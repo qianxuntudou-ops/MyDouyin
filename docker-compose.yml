@@ -1,9 +1,9 @@
 services:
   mydouyin-companion:
     # Pre-built multi-arch image (linux/amd64 & linux/arm64), kept in sync on releases:
-    image: ghcr.io/margbug01/mydouyin-companion:latest
+    image: ghcr.io/qianxuntudou-ops/mydouyin-companion:latest
     # Mainland China GHCR mirror (comment out the image above and uncomment this line):
-    # image: ghcr.nju.edu.cn/margbug01/mydouyin-companion:latest
+    # image: ghcr.nju.edu.cn/qianxuntudou-ops/mydouyin-companion:latest
     # Optional local source build (with Mainland China Go & APT mirrors):
     # build:
     #   context: .

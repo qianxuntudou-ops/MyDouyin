@@ -1,8 +1,8 @@
 services:
   mydouyin-web:
-    image: ghcr.io/margbug01/mydouyin-web:latest
+    image: ghcr.io/qianxuntudou-ops/mydouyin-web:latest
     # 国内可将上一行替换为南大镜像
-    # image: ghcr.nju.edu.cn/margbug01/mydouyin-web:latest
+    # image: ghcr.nju.edu.cn/qianxuntudou-ops/mydouyin-web:latest
     # 从仓库根目录本地构建时，注释 image 并取消下方 build 注释
     # build:
     #   context: .
