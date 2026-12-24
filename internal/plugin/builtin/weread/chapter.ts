@@ -1,6 +1,5 @@
 // chapter.ts — 微信读书 Web reader 章节内容管线：签名参数组装、碎片解密、
-// XHTML/TXT 段落提取。移植自 internal/weread/webcrypto.go 与 webapi.go
-// （ChapterReadEncrypted / fetchChapterFrag / xhtmlParagraphs / splitLines）。
+// XHTML/TXT 段落提取。
 //
 // 管线总览：
 //   请求:  POST /web/book/chapter/{e_0..e_3,t_0,t_1}，body 为 chapterContentParams
@@ -123,6 +122,7 @@ const BLOCK_TAGS: Record<string, boolean> = {
   p: true, div: true, h1: true, h2: true, h3: true, h4: true, h5: true,
   h6: true, li: true, blockquote: true, section: true, article: true,
   pre: true, td: true, th: true, caption: true, dt: true, dd: true,
+  figure: true, figcaption: true,
 };
 
 // HTML 空元素：无闭合标签，不进栈
@@ -136,16 +136,28 @@ interface XmlNode {
   tag: string;          // 元素标签（小写）；text 节点为 ""
   text: string;         // text 节点的实体解码后内容
   children: XmlNode[];
+  attrs?: { [name: string]: string };
 }
 
-// decodeEntities：&amp; &lt; &gt; &quot; &#xNN; &#NN; &nbsp;，未知实体原样保留。
+function parseAttrs(s: string): { [name: string]: string } {
+  const out: { [name: string]: string } = {};
+  const re = /([A-Za-z_:][-A-Za-z0-9_:.]*)\s*=\s*("([^"]*)"|'([^']*)')/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null) {
+    out[m[1].toLowerCase()] = decodeEntities(m[3] !== undefined ? m[3] : m[4]);
+  }
+  return out;
+}
+
+// decodeEntities：&amp; &lt; &gt; &quot; &apos; &#xNN; &#NN; &nbsp;，未知实体原样保留。
 function decodeEntities(s: string): string {
-  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|nbsp);/g, (m, ent: string) => {
+  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos|nbsp);/g, (m, ent: string) => {
     if (ent === "amp") return "&";
     if (ent === "lt") return "<";
     if (ent === "gt") return ">";
     if (ent === "quot") return "\"";
-    if (ent === "nbsp") return " ";
+    if (ent === "apos") return "'";
+    if (ent === "nbsp") return "\u00a0";
     if (ent.charAt(0) === "#") {
       const cp = ent.charAt(1) === "x" || ent.charAt(1) === "X"
         ? parseInt(ent.slice(2), 16)
@@ -216,6 +228,7 @@ function parseXhtml(xhtml: string): XmlNode {
       }
       if (name) {
         const node: XmlNode = { tag: name, text: "", children: [] };
+        node.attrs = parseAttrs(inner.slice(j));
         stack[stack.length - 1].children.push(node);
         if (!selfClose && !VOID_TAGS[name]) stack.push(node);
       }
@@ -249,43 +262,261 @@ function scanTagEnd(s: string, from: number): number {
   return -1;
 }
 
+interface ImgRef {
+  node: XmlNode;
+  fallbackRatio: number;
+}
+
+function parsePxAttr(raw: string | undefined): number {
+  const s = (raw || "").replace(/^\s+|\s+$/g, "");
+  if (!/^\d+(?:\.\d+)?(?:px)?$/i.test(s)) return 0;
+  const n = parseFloat(s);
+  return n > 0 ? n : 0;
+}
+
+function svgViewBoxRatio(attrs: { [name: string]: string } | undefined): number {
+  if (!attrs) return 0;
+  const vb = (attrs["viewbox"] || "").replace(/^\s+|\s+$/g, "");
+  if (vb) {
+    const nums = vb.split(/[\s,]+/);
+    if (nums.length === 4) {
+      const w = parseFloat(nums[2]);
+      const h = parseFloat(nums[3]);
+      if (w > 0 && h > 0) return h / w;
+    }
+  }
+  const w = parsePxAttr(attrs["width"]);
+  const h = parsePxAttr(attrs["height"]);
+  return w > 0 && h > 0 ? h / w : 0;
+}
+
 // collect：与 Go 版一致——收集节点全部后代文本（内联标签不切断），
 // 即使内部嵌套块级元素也并入本段。
-function collectText(node: XmlNode, out: string[]): void {
+// imgs 不为空时，图片在文字里的位置留一个 U+FFFC，图按顺序记进 imgs。
+function collectText(node: XmlNode, out: string[], imgs?: ImgRef[], svgRatio = 0): void {
   for (let i = 0; i < node.children.length; i++) {
     const c = node.children[i];
     if (c.tag === "") {
       out.push(c.text);
+    } else if ((c.tag === "img" || c.tag === "image") && imgs) {
+      out.push(OBJ);
+      imgs.push({ node: c, fallbackRatio: svgRatio });
+    } else if (c.tag === "br" && imgs) {
+      out.push(CUT);
+    } else if (c.tag === "svg") {
+      const nextRatio = svgViewBoxRatio(c.attrs) || svgRatio;
+      collectText(c, out, imgs, nextRatio);
     } else {
-      collectText(c, out);
+      // 内部的块边界留一个 CUT，好认出自成一行的插图（#1218）。
+      const block = imgs && BLOCK_TAGS[c.tag];
+      if (block) out.push(CUT);
+      collectText(c, out, imgs, svgRatio);
+      if (block) out.push(CUT);
     }
   }
 }
 
-// xhtmlParagraphs：解密 XHTML → 纯文本段落数组。
+// CUT 是文字里的块边界或换行：连接文字时去掉，只用来认插图。
+const CUT = "\u0000";
+
+const OBJ = "\uFFFC";
+
+// ChapterImage 是正文里的一张插图：paragraphs[index] 是它占的空段，
+// ratio 是高/宽（网页版 img 的 data-ratio），不知道时为 0。
+export interface ChapterImage {
+  index: number;
+  url: string;
+  ratio: number;
+  // inline：句子里的图（书里没有字形的生僻字，如 class="s-pic"），不占段：
+  // paragraphs[index] 里按顺序的 U+FFFC 就是它们的位置，按字号显示。
+  inline?: boolean;
+}
+
+export interface XhtmlContent {
+  paragraphs: string[];
+  images: ChapterImage[];
+}
+
+// 底图页（body class 含 basemap，如章首页）上的图是给网页底色叠的装饰纹理
+// （透明底白花纹），放在纸色背景上只是一块空白，不当插图。
+function isDecor(node: XmlNode): boolean {
+  return /basemap/i.test((node.attrs && node.attrs["class"]) || "");
+}
+
+function isFootnote(img: XmlNode): boolean {
+  const a = img.attrs || {};
+  return /note/i.test(a["class"] || "");
+}
+
+function normalizeImageURL(raw: string | undefined): string {
+  let u = (raw || "").replace(/^\s+|\s+$/g, "");
+  if (!u) return "";
+  if (u.indexOf("//") === 0) u = "https:" + u;
+  return /^https?:\/\//i.test(u) ? u : "";
+}
+
+function imageURLOf(img: XmlNode): string {
+  const a = img.attrs || {};
+  const keys = ["src", "data-src", "data-original", "xlink:href", "href"];
+  for (let i = 0; i < keys.length; i++) {
+    const u = normalizeImageURL(a[keys[i]]);
+    if (u) return u;
+  }
+  return "";
+}
+
+// 真正的行内字形/小图标（生僻字图 class="s-pic"、行内表情/按钮图标，或明确像素尺寸 <60×48）：
+// 留在句子里占 U+FFFC；其余插图/教程截图即使和文字/<span>同段也独立成块（#1104）。
+function isInlineGlyph(img: XmlNode): boolean {
+  const a = img.attrs || {};
+  if (/s-pic|inline|emot|emoji|icon/i.test(a["class"] || "")) return true;
+  const w = parsePxAttr(a["data-w"]) || parsePxAttr(a["width"]);
+  const h = parsePxAttr(a["data-h"]) || parsePxAttr(a["height"]);
+  return (w > 0 && w < 60) || (h > 0 && h < 48);
+}
+
+function imageRatioOf(img: XmlNode, fallbackRatio: number): number {
+  const a = img.attrs || {};
+  let ratio = parseFloat(a["data-ratio"] || "");
+  if (!(ratio > 0)) {
+    const w = parsePxAttr(a["data-w"]) || parsePxAttr(a["data-w-new"]) || parsePxAttr(a["width"]);
+    const h = parsePxAttr(a["data-h"]) || parsePxAttr(a["height"]);
+    ratio = h > 0 && w > 0 ? h / w : 0;
+  }
+  if (!(ratio > 0) && fallbackRatio > 0) ratio = fallbackRatio;
+  return ratio > 0 ? ratio : 0;
+}
+
+// 行内小图（注释角标、生僻字图）不当插图：宽度不到 60px 或注释类。
+function imageOf(ref: ImgRef): { url: string; ratio: number } | null {
+  const img = ref.node;
+  if (isFootnote(img)) return null;
+  const url = imageURLOf(img);
+  if (!url) return null;
+  const a = img.attrs || {};
+  const w = parsePxAttr(a["data-w"]) || parsePxAttr(a["data-w-new"]) || parsePxAttr(a["width"]);
+  if (w > 0 && w < 60) return null;
+  return { url, ratio: imageRatioOf(img, ref.fallbackRatio) };
+}
+
+// xhtmlContent：解密 XHTML → 纯文本段落数组 + 插图。
 // 沙箱无 DOM parser，使用引号感知的容错标签扫描建树后按 Go 语义走：
 // 对每个块级元素收集其后代文本为一段（trim、去空），非块级子树内的
-// 裸文本（如 <title>、行间游离文本）不产出段落。
-export function xhtmlParagraphs(xhtml: string): string[] {
+// 裸文本（如 <title>、行间游离文本）不产出段落。块里的插图跟在该块文字
+// 之后，每张占一个空段。
+export function xhtmlContent(xhtml: string): XhtmlContent {
   // HTML 规范：CR/CRLF 归一化为 LF（与 Go net/html 行为一致）
   xhtml = xhtml.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const doc = parseXhtml(xhtml);
   const paras: string[] = [];
-  const walk = (node: XmlNode): void => {
-    for (let i = 0; i < node.children.length; i++) {
-      const c = node.children[i];
-      if (c.tag !== "" && BLOCK_TAGS[c.tag]) {
-        const parts: string[] = [];
-        collectText(c, parts);
-        const t = parts.join("").replace(/^\s+|\s+$/g, "");
-        if (t !== "") paras.push(t);
-        continue;
-      }
-      walk(c);
+  const images: ChapterImage[] = [];
+  const pushImages = (imgs: ImgRef[]): void => {
+    for (let k = 0; k < imgs.length; k++) {
+      const im = imageOf(imgs[k]);
+      if (!im) continue;
+      images.push({ index: paras.length, url: im.url, ratio: im.ratio });
+      paras.push("");
     }
   };
-  walk(doc);
-  return paras;
+  const flushTextRun = (rawText: string, inlineRefs: ImgRef[]): void => {
+    const t = rawText.replace(/^\s+|\s+$/g, "");
+    if (t.split(OBJ).join("") === "") return;
+    for (let m = 0; m < inlineRefs.length; m++) {
+      const ref = inlineRefs[m];
+      const url = imageURLOf(ref.node);
+      if (!url) continue;
+      images.push({
+        index: paras.length,
+        url,
+        ratio: imageRatioOf(ref.node, ref.fallbackRatio),
+        inline: true,
+      });
+    }
+    paras.push(t);
+  };
+  // 文字段里的图：生僻字/小图标留在句子里（U+FFFC + inline: true），
+  // 其余插图/截图从文字里拆出来独立占空段，避免移动端丢图（#1104）；
+  // 脚注角标（note 类、相对路径）连占位符一起去掉。
+  const flushMixed = (rawText: string, refs: ImgRef[], inDecor: boolean): void => {
+    if (rawText.split(OBJ).join("").replace(/^\s+|\s+$/g, "") === "") {
+      if (!inDecor) pushImages(refs);
+      return;
+    }
+    const pieces = rawText.split(OBJ);
+    let curText = pieces[0];
+    let curInline: ImgRef[] = [];
+    for (let m = 0; m < refs.length; m++) {
+      const ref = refs[m];
+      const nextPiece = pieces[m + 1] || "";
+      if (isFootnote(ref.node)) {
+        curText += nextPiece;
+        continue;
+      }
+      const url = imageURLOf(ref.node);
+      if (!url) {
+        curText += nextPiece;
+        continue;
+      }
+      if (isInlineGlyph(ref.node)) {
+        curText += OBJ + nextPiece;
+        curInline.push(ref);
+        continue;
+      }
+      flushTextRun(curText, curInline);
+      curText = nextPiece;
+      curInline = [];
+      if (!inDecor) pushImages([ref]);
+    }
+    flushTextRun(curText, curInline);
+  };
+  // decor：在装饰底图页里，照常出文字段，不出图。
+  const walk = (node: XmlNode, decor: boolean, svgRatio: number): void => {
+    for (let i = 0; i < node.children.length; i++) {
+      const c = node.children[i];
+      const inDecor = decor || isDecor(c);
+      if (c.tag !== "" && BLOCK_TAGS[c.tag]) {
+        const parts: string[] = [];
+        const imgs: ImgRef[] = [];
+        collectText(c, parts, imgs, svgRatio);
+        // 块里的文字连成一段（内部块边界不切断）；只有图、没有字的那一行
+        // （图注另起一块或隔着 <br>）是插图，自成一段，如网页版所示（#1218）。
+        let text = "";
+        let textImgs: ImgRef[] = [];
+        let k = 0;
+        const flush = (): void => {
+          flushMixed(text, textImgs, inDecor);
+          text = "";
+          textImgs = [];
+        };
+        const segs = parts.join("").split(CUT);
+        for (let s = 0; s < segs.length; s++) {
+          const n = segs[s].split(OBJ).length - 1;
+          const segImgs = imgs.slice(k, k + n);
+          k += n;
+          if (n > 0 && segs[s].split(OBJ).join("").replace(/\s+/g, "") === "") {
+            flush();
+            if (!inDecor) pushImages(segImgs);
+          } else {
+            text += segs[s];
+            textImgs = textImgs.concat(segImgs);
+          }
+        }
+        flush();
+        continue;
+      }
+      if (c.tag === "img" || c.tag === "image") {
+        if (!inDecor) pushImages([{ node: c, fallbackRatio: svgRatio }]);
+        continue;
+      }
+      if (c.tag === "svg") {
+        walk(c, inDecor, svgViewBoxRatio(c.attrs) || svgRatio);
+        continue;
+      }
+      walk(c, inDecor, svgRatio);
+    }
+  };
+  walk(doc, false, 0);
+  return { paragraphs: paras, images };
 }
 
 // ---------- TXT → 段落 ----------

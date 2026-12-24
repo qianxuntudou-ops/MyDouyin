@@ -252,6 +252,7 @@ type ytCommentFeed struct {
 	err     string
 	gen     int
 	threads map[string]*ytReplyThread
+	trans   map[string]*ytCommentTrans // translations by comment ID, once asked for (#1125)
 	list    ui.ListState
 }
 
@@ -285,11 +286,13 @@ type ytPlayer struct {
 	session *yt.WatchSession
 	detail  yt.VideoDetail
 
-	wantHeight int // 0 = auto
-	streamItag int // eligible for an SDR retry if nonzero
+	wantHeight int  // 0 = auto
+	streamItag int  // eligible for an SDR retry if nonzero
+	streamAV1  bool // what plays is AV1, played again in H.264 should it fail before a picture
 	curHeight  int
 	curFPS     int
 	heights    []int
+	av1Heights []int // the heights the video has that need AV1, which this system does not decode
 
 	pl       players
 	stream   extStream // what pl plays, as 外部播放 hands it over
@@ -339,7 +342,6 @@ type ytPlayer struct {
 	subtitles    []yt.SubtitleTrack
 	activeSubIdx int
 	subCues      []yt.SubtitleCue
-	subBilingual bool
 	subLoading   bool
 	subGen       int
 
@@ -358,6 +360,8 @@ type ytPlayer struct {
 
 	// Local hub timeline reporting (throttled on per-frame ticks)
 	lastHubWall time.Time
+
+	sponsor biliSponsor // YouTube's 空降助手, by video ID (yt_sponsor.go)
 }
 
 func (yp *ytPlayer) isLive() bool {
@@ -454,6 +458,7 @@ func (yp *ytPlayer) releasePlayer() {
 	yp.pl.close()
 	yp.pl = players{}
 	yp.streamItag = 0
+	yp.streamAV1 = false
 	yp.loading = false
 	yp.seeking = false
 }
@@ -508,6 +513,7 @@ func (yp *ytPlayer) pauseMedia() {
 
 // jump is a seek the user asked for: the stage shows when it waits for data.
 func (yp *ytPlayer) jump(t time.Duration) {
+	yp.sponsor.seekedTo(t)
 	yp.seekMedia(t)
 	yp.seekWait.start()
 }
@@ -684,6 +690,9 @@ func (a *app) ytUpdatePlayback(yp *ytPlayer, at, dur time.Duration) {
 	}
 	yp.lastAt = at
 	yp.resume = at
+	if a.ytSponsorTick(yp, at) {
+		return
+	}
 	if yp.ended(at, dur) {
 		yp.finished = true
 		yp.paused = true
@@ -759,7 +768,6 @@ func (a *app) ytStartVideo(v yt.Video, resume time.Duration, from *ytPlayer) {
 		wantHeight:   a.ytQuality,
 		drawerTab:    ytDrawerTabRelated,
 		activeSubIdx: -1,
-		subBilingual: true,
 		comments:     newYTCommentFeed(),
 	}
 	if from != nil {
@@ -772,6 +780,17 @@ func (a *app) ytStartVideo(v yt.Video, resume time.Duration, from *ytPlayer) {
 		}
 	} else if v.PlaylistID != "" {
 		yp.playlist.Title = v.Title
+		if normalizeDefaultVideoPanel(a.defaultVideoPanel) == "related" && !a.clear {
+			yp.drawerOpen, yp.drawerTab = true, ytDrawerTabRelated
+		}
+	}
+	if from == nil && !a.clear {
+		switch normalizeDefaultVideoPanel(a.defaultVideoPanel) {
+		case "comments":
+			yp.drawerOpen, yp.drawerTab = true, ytDrawerTabComments
+		case "related":
+			yp.drawerOpen, yp.drawerTab = true, ytDrawerTabRelated
+		}
 	}
 	if v.PlaylistID == "" {
 		if yp.played == nil {
@@ -805,13 +824,28 @@ func (a *app) ytRetrySDR(yp *ytPlayer, rejectedItag int, resume time.Duration, e
 	return true
 }
 
+// ytRetryWithoutAV1 plays yp again in H.264 when its AV1 stream failed
+// before a picture: the system said it decodes AV1 and did not, and 1080p
+// beats a black screen (#1072). AV1 stays off until the next launch.
+func (a *app) ytRetryWithoutAV1(yp *ytPlayer, failed bool, resume time.Duration) bool {
+	y := a.yt
+	if !failed || y == nil || !y.cfg.AllowAV1 {
+		return false
+	}
+	log.Printf("youtube: AV1 failed before its first picture, H.264 from now on")
+	y.cfg.AllowAV1 = false
+	a.ytLoadPlayback(yp, resume, 0)
+	yp.status = "AV1 解码失败，正在改用 H.264…"
+	return true
+}
+
 func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag int) {
 	y := a.yt
 	if y == nil || y.svc == nil || yp == nil || yp.video.ID == "" {
 		return
 	}
 	keepPaused := yp.paused && (yp.pl.vp != nil || yp.loading || rejectedItag != 0)
-	pauseOnOpen := a.pauseOnOpen()
+	pauseOnOpen := a.pauseOnStreamOpen()
 	yp.releasePlayer()
 	ctx, cancel := context.WithCancel(context.Background())
 	yp.cancel = cancel
@@ -846,8 +880,14 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 	}
 	prepFn := a.prepareYTSABR
 	if prepFn == nil {
-		a.ytWeb.a = a
-		a.ytWeb.open() // robots.txt loads while the watch page downloads
+		// Start robots.txt alongside the watch page, outside the frame.
+		if a.win != nil {
+			a.post(func() {
+				if !a.quitting && a.yt == y && y.player == yp && yp.loadGen == gen {
+					a.ytWeb.open()
+				}
+			})
+		}
 		prepFn = func(c context.Context, s yt.Service, ws *yt.WatchSession) (string, []byte, error) {
 			return a.ytWeb.PrepareSABR(c, s, ws)
 		}
@@ -902,6 +942,10 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 				yp.video.DurationText = ws.Detail.DurationText
 			}
 			yp.heights = yt.AvailableHeights(ws.Formats, allowAV1)
+			yp.av1Heights = nil
+			if !allowAV1 {
+				yp.av1Heights = yt.AV1OnlyHeights(ws.Formats)
+			}
 			yp.audioTracks = yt.AvailableAudioTracks(ws.Formats)
 			yp.subtitles = ws.Subtitles
 			yp.status = "正在准备原生播放流…"
@@ -909,7 +953,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 				yp.comments.token = ws.Detail.CommentsToken
 				a.ytLoadComments(yp, true)
 			}
-			if !a.subtitlesOff && len(ws.Subtitles) > 0 && yp.activeSubIdx < 0 {
+			if !a.ytSubtitlesOff && len(ws.Subtitles) > 0 && yp.activeSubIdx < 0 {
 				idx := pickYTSubtitleTrack(ws.Subtitles)
 				if idx >= 0 {
 					a.ytSelectSubtitle(yp, idx)
@@ -974,9 +1018,11 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 			selH       int
 			selFPS     int
 			selItag    int
+			selAV1     bool
+			av1Failed  bool
 			selAudioID string
 		)
-		if ws.IsLive && ws.HLSManifestURL != "" {
+		if ws.PlaysHLS() {
 			opts := media.StreamOptions{
 				Headers:  svc.MediaHeaders(),
 				Client:   svc.MediaClient(),
@@ -994,7 +1040,9 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 						return f.IsVideo && (f.IsHDR || f.Itag == rejectedItag)
 					})
 				}
-				vFmt, aFmt := yt.PickFormatsWithAudio(formats, wantH, wantAudio, preferH264, ytPickAV1(allowAV1, wantH))
+				// Windows carries AV1 in one muxed fMP4 stream, which a broadcast cannot have.
+				av1 := ytPickAV1(allowAV1, wantH) && !(ws.IsLive && runtime.GOOS == "windows")
+				vFmt, aFmt := yt.PickFormatsWithAudio(formats, wantH, wantAudio, preferH264, av1)
 				if vFmt == nil {
 					if rejectedItag != 0 {
 						err = errors.New("当前显示输出没有兼容的 SDR 视频轨")
@@ -1003,6 +1051,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 					}
 				} else {
 					selH, selFPS = vFmt.Res(), vFmt.FPS
+					selAV1 = strings.HasPrefix(strings.ToLower(vFmt.Codecs), "av01")
 					if rejectedItag == 0 {
 						selItag = vFmt.Itag
 					}
@@ -1033,6 +1082,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 						}
 						stream = extStream{opts: opts, live: ws.IsLive}
 						pl, err = openFn(ctx, "", opts, native)
+						av1Failed = err != nil && selAV1
 						if errors.Is(err, media.ErrSABRLiveUnsupported) {
 							err = errors.New("Windows 版暂不支持播放 YouTube 直播，可点击「浏览器打开」观看")
 						}
@@ -1057,19 +1107,20 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 				yp.cancel = nil
 				cancel()
 				pl.close()
-				if !a.ytRetrySDR(yp, selItag, resume, err) {
+				if !a.ytRetrySDR(yp, selItag, resume, err) && !a.ytRetryWithoutAV1(yp, av1Failed, resume) {
 					yp.errMsg = err.Error()
 				}
 				return
 			}
 			yp.pl, yp.stream = pl, stream
 			yp.streamItag = selItag
+			yp.streamAV1 = selAV1
 			yp.curHeight = selH
 			yp.curFPS = selFPS
 			yp.curAudioTrackID = selAudioID
 			yp.errMsg, yp.errHint = "", ""
 			yp.finished = false
-			speed := a.speedOf(modeYouTube)
+			speed := a.rateOf(modeYouTube)
 			if speed <= 0 {
 				speed = 1
 			}
@@ -1078,7 +1129,7 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 				yp.seekMedia(resume)
 			}
 			volumeNow.Store(a.loudness())
-			yp.paused = keepPaused || pauseOnOpen()
+			yp.paused = keepPaused || pauseOnOpen(yp.isLive())
 			if yp.paused {
 				yp.applyVolume(a.sound(modeYouTube))
 				yp.pauseMedia()
@@ -1095,35 +1146,40 @@ func (a *app) ytLoadPlayback(yp *ytPlayer, resume time.Duration, rejectedItag in
 // back for the ad it would have shown.
 func (a *app) ytSABRSource(svc yt.Service, ws *yt.WatchSession, vFmt, aFmt *yt.Format, solvedURL string, poToken []byte,
 	prep func(context.Context, yt.Service, *yt.WatchSession) (string, []byte, error), onBackoff func(time.Duration)) *media.SABRSource {
-	var jsMu sync.Mutex
-	curJSURL := ws.PlayerJSURL
+	var curMu sync.Mutex
+	cur := ws // as the last reload got it
+	current := func() *yt.WatchSession {
+		curMu.Lock()
+		defer curMu.Unlock()
+		return cur
+	}
 	src := &media.SABRSource{
 		VideoID:         ws.VideoID,
 		StreamingURL:    solvedURL,
 		UstreamerConfig: ws.UstreamerConfig,
 		PoToken:         poToken,
-		ClientNameID:    1,
+		ClientNameID:    ws.SABRClient(),
 		ClientVersion:   ws.ClientVersion,
 		Video:           ytFormatToSABR(*vFmt),
 		Duration:        time.Duration(ws.Detail.DurationSec) * time.Second,
 		Live:            ws.IsLive,
 		OnMintPo: func(mctx context.Context) ([]byte, error) {
-			a.ytWeb.a = a
+			if current().TVClient {
+				return nil, nil
+			}
 			return a.ytWeb.MintPoToken(mctx, svc, ws.VideoID)
 		},
 		OnBackoff: onBackoff,
 		OnSolveN: func(sctx context.Context, origN string) (string, error) {
-			jsMu.Lock()
-			jsURL := curJSURL
-			jsMu.Unlock()
+			jsURL := current().PlayerJSURL
 			if jsURL == "" {
 				return origN, nil
 			}
-			a.ytWeb.a = a
 			return a.ytWeb.SolveN(sctx, svc, jsURL, origN)
 		},
 		OnReload: func(rctx context.Context, _ string) (media.SABRReloadResult, error) {
-			nws, rerr := svc.Watch(rctx, ws.VideoID)
+			old := current()
+			nws, rerr := yt.Renew(rctx, svc, old)
 			if rerr != nil {
 				return media.SABRReloadResult{}, rerr
 			}
@@ -1131,15 +1187,18 @@ func (a *app) ytSABRSource(svc yt.Service, ws *yt.WatchSession, vFmt, aFmt *yt.F
 			if perr != nil {
 				return media.SABRReloadResult{}, perr
 			}
-			if nws.PlayerJSURL != "" {
-				jsMu.Lock()
-				curJSURL = nws.PlayerJSURL
-				jsMu.Unlock()
+			if nws.PlayerJSURL == "" {
+				nws.PlayerJSURL = old.PlayerJSURL
 			}
+			curMu.Lock()
+			cur = nws
+			curMu.Unlock()
 			return media.SABRReloadResult{
 				StreamingURL:    nu,
 				UstreamerConfig: nws.UstreamerConfig,
 				PoToken:         np,
+				ClientNameID:    nws.SABRClient(),
+				ClientVersion:   nws.ClientVersion,
 			}, nil
 		},
 	}
@@ -1283,8 +1342,9 @@ func (a *app) ytSelectSubtitle(yp *ytPlayer, idx int) {
 	gen := yp.subGen
 	tr := yp.subtitles[idx]
 	svc := y.svc
-	wantTrans := !a.subTranslateOff && !isChineseSubtitleLang(tr.Lang)
+	wantTrans := !a.ytSubTranslateOff && !isChineseSubtitleLang(tr.Lang)
 	targetLang := a.subtitleTranslateTarget()
+	custom, useCustom := a.customTranslation()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1303,11 +1363,17 @@ func (a *app) ytSelectSubtitle(yp *ytPlayer, idx int) {
 		if err != nil || !wantTrans || len(cues) == 0 {
 			return
 		}
-		tctx, tcancel := context.WithTimeout(context.Background(), 45*time.Second)
-		translated, terr := svc.TranslateSubtitles(tctx, cues, targetLang)
-		tcancel()
-		if terr != nil {
-			return
+		var translated []yt.SubtitleCue
+		if useCustom {
+			translated = ytCustomTranslate(svc, custom, cues, targetLang)
+		} else {
+			tctx, tcancel := context.WithTimeout(context.Background(), 45*time.Second)
+			var terr error
+			translated, terr = svc.TranslateSubtitles(tctx, cues, targetLang)
+			tcancel()
+			if terr != nil {
+				return
+			}
 		}
 		a.post(func() {
 			if a.yt != y || y.player != yp || yp.subGen != gen {
@@ -1316,6 +1382,44 @@ func (a *app) ytSelectSubtitle(yp *ytPlayer, idx int) {
 			yp.subCues = translated
 		})
 	}()
+}
+
+// ytCustomTranslate translates cues with the custom AI or local translator.
+// Cues it couldn't translate go to the free chain, so a failing endpoint still
+// leaves translated subtitles.
+func ytCustomTranslate(svc yt.Service, cfg aisub.Config, cues []yt.SubtitleCue, target string) []yt.SubtitleCue {
+	lines := make([]string, len(cues))
+	for i, cue := range cues {
+		lines[i] = cue.Text
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	values, err := aisub.TranslateLines(ctx, cfg, target, lines)
+	cancel()
+	out := slices.Clone(cues)
+	for i, v := range values {
+		out[i].Translated = v
+	}
+	if err == nil {
+		return out
+	}
+	log.Printf("youtube: custom subtitle translation failed, using built-in translation: %v", err)
+	var missing []int
+	var rest []yt.SubtitleCue
+	for i, cue := range out {
+		if cue.Translated == "" {
+			missing = append(missing, i)
+			rest = append(rest, cue)
+		}
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), 45*time.Second)
+	free, ferr := svc.TranslateSubtitles(ctx, rest, target)
+	cancel()
+	if ferr == nil && len(free) == len(rest) {
+		for k, i := range missing {
+			out[i] = free[k]
+		}
+	}
+	return out
 }
 
 func (a *app) ytLoadComments(yp *ytPlayer, reset bool) {
@@ -1592,9 +1696,8 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		now := c.Now()
 		px, py, over := box.PointerPosition()
 		overBar := over && bounds.H > 0 && py >= bounds.H-72
-		overOverlay := over && !a.clear && yp.hud.overlayHovered
 		pinned := yp.paused || yp.dragging || yp.errMsg != "" ||
-			yp.qualityOpen || yp.speedOpen || yp.volumeOpen || yp.subtitleOpen || yp.audioOpen || overBar || overOverlay
+			yp.qualityOpen || yp.speedOpen || yp.volumeOpen || yp.subtitleOpen || yp.audioOpen || overBar
 		wantControls, hideIn := yp.hud.want(now, px, py, over, pinned)
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -1627,7 +1730,8 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		dur := yp.duration()
 		if yp.pl.vp != nil && yp.errMsg == "" {
 			if err := yp.pl.vp.Err(); err != nil && !errors.Is(err, io.EOF) {
-				if !a.ytRetrySDR(yp, yp.streamItag, at, err) {
+				if !a.ytRetrySDR(yp, yp.streamItag, at, err) &&
+					!a.ytRetryWithoutAV1(yp, yp.streamAV1 && !videoPictureReady(yp.pl.vp), at) {
 					yp.errMsg = err.Error()
 					yp.releasePlayer()
 				}
@@ -1640,7 +1744,7 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		if alpha > 0.05 {
 			bottomOffset = 74
 		}
-		hasNative := !a.subtitlesOff && yp.activeSubIdx >= 0 && (yp.subLoading || len(yp.subCues) > 0)
+		hasNative := !a.ytSubtitlesOff && yp.activeSubIdx >= 0 && (yp.subLoading || len(yp.subCues) > 0)
 		if !a.syncAndDrawAISubtitle(c, "yt", yp.aiSubSource(), at, yp.paused, hasNative, bottomOffset, bounds.H) {
 			if !a.clear && hasNative {
 				if cue, ok := ytActiveCue(yp.subCues, at); ok {
@@ -1651,7 +1755,7 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 							Background(ui.RGBA(0, 0, 0, 0.72)).PassThrough().Children(func() {
 							if cue.Translated != "" && cue.Translated != cue.Text {
 								ui.Text(c, tl(cue.Translated)).FontSize(size).FontWeight(600).TextColor(white)
-								if yp.subBilingual { // the original, smaller under it
+								if !a.ytSubTransOnly { // the original, smaller under it
 									ui.Text(c, tl(cue.Text)).FontSize(size * 0.78).TextColor(ui.RGBA(255, 255, 255, 0.78))
 								}
 							} else {
@@ -1697,7 +1801,11 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 				}
 				ui.Row(c).Gap(10).Children(func() {
 					if yp.signIn && ui.Button(c.Key("yt-verify"), tl("登录验证")).Clicked() {
-						a.ytOpenVerify(yp)
+						a.post(func() {
+							if !a.quitting && a.yt != nil && a.yt.player == yp && yp.signIn {
+								a.ytOpenVerify(yp)
+							}
+						})
 					}
 					if ui.Button(c.Key("yt-retry"), tl("重试")).Clicked() {
 						a.ytLoadWatchAndPlay(yp, yp.resume)
@@ -1739,9 +1847,12 @@ func (a *app) ytStage(c *ui.Context, y *ytApp, yp *ytPlayer) {
 		if !a.clear && yp.pl.vp != nil {
 			a.miniProgress(c, "yt-mini-progress", yp.at, dur, !yp.paused, alpha, pal.accent)
 		}
-		yp.hud.overlayHovered = a.ytStagePopovers(c, yp)
+		if !a.clear {
+			a.ytSponsorOverlay(c, yp, at, alpha > 0.05)
+		}
 		a.boostBadge(c)
 		a.stageIndicator(c)
+		a.drawStageClock(c, a.fullScreen(), alpha)
 	})
 }
 
@@ -1786,9 +1897,11 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 			}
 			return false
 		})
+		marks := a.ytSponsorMarks(yp, dur)
 		bar.Children(func() {
 			ui.Box(c).Absolute().Left(0).Right(0).Top(5).Height(4).Radius(2).Background(ui.RGBA(255, 255, 255, 0.25))
 			if w > 0 {
+				ytDrawSponsorMarks(c, marks, w, 5, 4)
 				fillW := w * frac
 				ui.Box(c).Absolute().Left(0).Top(5).Width(fillW).Height(4).Radius(2).Background(pal.accent)
 				// Chapter divider ticks.
@@ -1811,6 +1924,9 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 				}
 				hoverAt := time.Duration(float64(dur) * float64(pointer))
 				text := formatClock(hoverAt)
+				if name := sponsorMarkAt(marks, pointer, w); name != "" {
+					text += " · " + tl(name)
+				}
 				if ch := ytCurrentChapter(yp.detail.Chapters, int(hoverAt.Seconds())); ch != "" {
 					text += " · " + ch
 				}
@@ -1842,55 +1958,59 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 
 			// Subtitles button (always shown so AI real-time subtitles are reachable even without CC tracks).
 			subLbl := "字幕"
-			subActive := a.aiSub.on || (yp.activeSubIdx >= 0 && !a.subtitlesOff)
+			subActive := a.aiSub.on || (yp.activeSubIdx >= 0 && !a.ytSubtitlesOff)
 			if a.aiSub.on {
 				subLbl = "AI 字幕"
 			} else if yp.activeSubIdx >= 0 && yp.activeSubIdx < len(yp.subtitles) {
 				subLbl = "CC " + yp.subtitles[yp.activeSubIdx].Lang
 			}
-			if ytHudPill(c, "yt-sub-btn", subLbl, subActive) {
-				yp.subtitleOpen = !yp.subtitleOpen
-				yp.audioOpen, yp.qualityOpen, yp.speedOpen, yp.volumeOpen = false, false, false, false
-			}
+			sub := ytHudPill(c, "yt-sub-btn", subLbl, subActive)
+			a.pickerMenu(c, "yt-sub-menu", sub, &yp.subtitleOpen, 210, func() { a.ytSubtitleItems(c, yp) })
 
 			// Audio track button (shown for multi-language non-live videos).
 			if !yp.isLive() && len(yp.audioTracks) >= 2 {
-				if ytHudPill(c, "yt-aud-btn", "音轨", yp.audioOpen) {
-					yp.audioOpen = !yp.audioOpen
-					yp.subtitleOpen, yp.qualityOpen, yp.speedOpen, yp.volumeOpen = false, false, false, false
-				}
+				aud := ytHudPill(c, "yt-aud-btn", "音轨", yp.audioOpen)
+				a.pickerMenu(c, "yt-aud-menu", aud, &yp.audioOpen, 220, func() { a.ytAudioItems(c, yp) })
 			}
 
-			// Quality button.
-			qLbl := yt.QualityLabel(yp.curHeight, yp.curFPS)
-			if ytHudPill(c, "yt-q-btn", qLbl, yp.qualityOpen) {
-				yp.qualityOpen = !yp.qualityOpen
-				yp.audioOpen, yp.speedOpen, yp.volumeOpen, yp.subtitleOpen = false, false, false, false
-			}
+			q := ytHudPill(c, "yt-q-btn", yt.QualityLabel(yp.curHeight, yp.curFPS), yp.qualityOpen)
+			a.pickerMenu(c, "yt-q-menu", q, &yp.qualityOpen, 132, func() { a.ytQualityItems(c, yp) })
 
-			// Speed button.
 			sp := a.speedOf(modeYouTube)
 			sLbl := "倍速"
 			if math.Abs(sp-1) > 0.01 {
 				sLbl = fmt.Sprintf("%gx", sp)
 			}
-			if ytHudPill(c, "yt-sp-btn", sLbl, yp.speedOpen) {
-				yp.speedOpen = !yp.speedOpen
-				yp.audioOpen, yp.qualityOpen, yp.volumeOpen, yp.subtitleOpen = false, false, false, false
-			}
+			speed := ytHudPill(c, "yt-sp-btn", sLbl, yp.speedOpen)
+			a.pickerMenu(c, "yt-sp-menu", speed, &yp.speedOpen, 84, func() {
+				for _, s := range speeds {
+					if choice(c, fmt.Sprintf("%gx", s), math.Abs(sp-s) < 0.01).Clicked() {
+						yp.speedOpen = false
+						a.setSpeed(modeYouTube, s)
+					}
+				}
+			})
 
-			// Volume button.
 			volIcon := onOff(a.muted || a.volume <= 0.01, iconMuted, iconVolume)
-			if iconButton(c.Key("yt-vol-btn"), volIcon, 17, white, "音量").Clicked() {
-				yp.volumeOpen = !yp.volumeOpen
-				yp.audioOpen, yp.qualityOpen, yp.speedOpen, yp.subtitleOpen = false, false, false, false
-			}
+			vol := iconButton(c.Key("yt-vol-btn"), volIcon, 17, white, "音量").HandleInput(a.volumeWheel(a.nudgeVolume))
+			a.volumeMenu(c, "yt-vol-menu", vol, &yp.volumeOpen, a.nudgeVolume, func() {
+				if v, ok := a.volumeControl(c, "yt-volume", "音量大小", a.loudness(), &a.bar().held); ok {
+					a.setVolume(v, false)
+				}
+				m := iconButton(c.Key("yt-mute"), onOff(a.muted, iconMuted, iconVolume), 15, vid.text, onOff(a.muted, "取消静音", "静音")).AlignSelf(ui.Center)
+				if m.Clicked() {
+					if a.volume == 0 {
+						a.volume = 0.5
+					}
+					a.setVolume(a.volume, !a.muted)
+				}
+			})
 
 			// Theater / Fullscreen buttons.
-			if ytHudPill(c, "yt-theater-btn", onOff(a.theater, "退出剧场", "剧场"), a.theater) {
+			if ytHudPill(c, "yt-theater-btn", onOff(a.theater, "退出剧场", "剧场"), a.theater).Clicked() {
 				a.toggleTheater()
 			}
-			if a.theater && ytHudPill(c, "yt-drawer-btn", onOff(yp.drawerOpen, "收起栏", "展开栏"), yp.drawerOpen) {
+			if a.theater && ytHudPill(c, "yt-drawer-btn", onOff(yp.drawerOpen, "收起栏", "展开栏"), yp.drawerOpen).Clicked() {
 				yp.drawerOpen = !yp.drawerOpen
 			}
 			if yp.extShown {
@@ -1909,7 +2029,7 @@ func (a *app) ytControlsBar(c *ui.Context, yp *ytPlayer, at, dur time.Duration, 
 // gap before it.
 const ytExtWidth = 32 + 8
 
-func ytHudPill(c *ui.Context, key, label string, active bool) bool {
+func ytHudPill(c *ui.Context, key, label string, active bool) ui.Element {
 	btn := ui.ButtonBase(c.Key(key)).Height(26).PaddingX(9).Radius(6).Center().FocusRing(false).Label(tl(label))
 	bg := ui.RGBA(255, 255, 255, 0.12)
 	if active {
@@ -1920,7 +2040,7 @@ func ytHudPill(c *ui.Context, key, label string, active bool) bool {
 	btn.Background(bg).Children(func() {
 		ui.Text(c, tl(label)).FontSize(12).FontWeight(600).TextColor(white).SingleLine()
 	})
-	return btn.Clicked()
+	return btn
 }
 
 func ytCurrentChapter(chaps []yt.Chapter, sec int) string {
@@ -1933,200 +2053,6 @@ func ytCurrentChapter(chaps []yt.Chapter, sec int) string {
 		}
 	}
 	return cur
-}
-
-func (a *app) ytStagePopovers(c *ui.Context, yp *ytPlayer) bool {
-	hovered := false
-	if yp.qualityOpen {
-		pop := ui.Column(c.Key("yt-q-pop")).Absolute().Right(120).Bottom(62).Width(120).Padding(6).Gap(3).Radius(10).
-			Background(ui.RGBA(20, 22, 28, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.12)).ZIndex(24)
-		if pop.Hovered() {
-			hovered = true
-		}
-		pop.Children(func() {
-			addOpt := func(h int, lbl string) {
-				on := (h == 0 && yp.wantHeight == 0) || (h > 0 && yp.wantHeight == h)
-				btn := ui.ButtonBase(c.Key(fmt.Sprintf("ytq:%d", h))).Height(28).PaddingX(10).Radius(6).
-					Justify(ui.Start).AlignItems(ui.Center).FocusRing(false).Label(tl(lbl))
-				if on {
-					btn.Background(pal.accent.Alpha(0.25))
-				} else if btn.Hovered() {
-					btn.Background(ui.RGBA(255, 255, 255, 0.10))
-				}
-				btn.Children(func() {
-					ui.Text(c, tl(lbl)).FontSize(12.5).FontWeight(onOff(on, 600, 400)).TextColor(onOff(on, pal.accent, white)).SingleLine()
-				})
-				if btn.Clicked() {
-					yp.qualityOpen = false
-					a.ytSetQuality(h)
-				}
-			}
-			if yp.wantHeight > 0 && yp.curHeight > 0 && !slices.Contains(yp.heights, yp.wantHeight) {
-				ui.Text(c, tl("本片没有 "+yt.QualityLabel(yp.wantHeight, 0)+"，已回退到 "+yt.QualityLabel(yp.curHeight, 0))).
-					FontSize(11).TextColor(ui.RGBA(255, 255, 255, 0.6)).Padding(4, 10, 4, 10)
-			}
-			addOpt(0, "自动")
-			for _, h := range yp.heights {
-				addOpt(h, yt.QualityLabel(h, 0))
-			}
-		})
-	}
-	if yp.speedOpen {
-		pop := ui.Column(c.Key("yt-sp-pop")).Absolute().Right(80).Bottom(62).Width(92).Padding(6).Gap(3).Radius(10).
-			Background(ui.RGBA(20, 22, 28, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.12)).ZIndex(24)
-		if pop.Hovered() {
-			hovered = true
-		}
-		pop.Children(func() {
-			for _, sp := range speeds {
-				on := math.Abs(a.speedOf(modeYouTube)-sp) < 0.01
-				lbl := fmt.Sprintf("%gx", sp)
-				btn := ui.ButtonBase(c.Key("ytsp:" + lbl)).Height(28).PaddingX(10).Radius(6).Center().FocusRing(false).Label(tl(lbl))
-				if on {
-					btn.Background(pal.accent.Alpha(0.25))
-				} else if btn.Hovered() {
-					btn.Background(ui.RGBA(255, 255, 255, 0.10))
-				}
-				btn.Children(func() {
-					ui.Text(c, tl(lbl)).FontSize(12.5).FontWeight(onOff(on, 600, 400)).TextColor(onOff(on, pal.accent, white))
-				})
-				if btn.Clicked() {
-					yp.speedOpen = false
-					a.setSpeed(modeYouTube, sp)
-				}
-			}
-		})
-	}
-	if yp.subtitleOpen {
-		key := yp.aiSubKey()
-		pop := ui.Column(c.Key("yt-sub-pop")).Absolute().Right(170).Bottom(62).Width(210).Padding(6).Gap(3).Radius(10).
-			Background(ui.RGBA(20, 22, 28, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.12)).ZIndex(24)
-		if pop.Hovered() {
-			hovered = true
-		}
-		pop.Children(func() {
-			// Off option + bilingual toggle
-			offOn := !a.aiSub.on && yp.activeSubIdx < 0
-			offBtn := ui.ButtonBase(c.Key("ytsub:off")).Height(28).PaddingX(10).Radius(6).Justify(ui.Start).AlignItems(ui.Center).FocusRing(false).Label(tl("关闭字幕"))
-			if offOn {
-				offBtn.Background(pal.accent.Alpha(0.25))
-			} else if offBtn.Hovered() {
-				offBtn.Background(ui.RGBA(255, 255, 255, 0.10))
-			}
-			offBtn.Children(func() {
-				ui.Text(c, tl("关闭字幕")).FontSize(12.5).TextColor(onOff(offOn, pal.accent, white))
-			})
-			if offBtn.Clicked() {
-				a.setAISubEnabled(false)
-				a.ytSelectSubtitle(yp, -1)
-			}
-
-			if len(yp.subtitles) > 0 {
-				biBtn := ui.ButtonBase(c.Key("ytsub:bi")).Height(28).PaddingX(10).Radius(6).Justify(ui.Start).AlignItems(ui.Center).FocusRing(false).Label(tl("双语显示"))
-				if biBtn.Hovered() {
-					biBtn.Background(ui.RGBA(255, 255, 255, 0.10))
-				}
-				biBtn.Children(func() {
-					ui.Text(c, tl(onOff(yp.subBilingual, "✓ 中英双语字幕", "  仅显示译文"))).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.85))
-				})
-				if biBtn.Clicked() {
-					yp.subBilingual = !yp.subBilingual
-				}
-
-				ui.Box(c).FillWidth().Height(1).Background(ui.RGBA(255, 255, 255, 0.12))
-				for i, tr := range yp.subtitles[:min(10, len(yp.subtitles))] {
-					on := !a.aiSub.on && yp.activeSubIdx == i
-					lbl := tr.Name
-					if tr.Auto {
-						lbl += " (自动)"
-					}
-					btn := ui.ButtonBase(c.Key(fmt.Sprintf("ytsub:%d", i))).Height(28).PaddingX(10).Radius(6).Justify(ui.Start).AlignItems(ui.Center).FocusRing(false).Label(tl(lbl))
-					if on {
-						btn.Background(pal.accent.Alpha(0.25))
-					} else if btn.Hovered() {
-						btn.Background(ui.RGBA(255, 255, 255, 0.10))
-					}
-					btn.Children(func() {
-						ui.Text(c, tl(lbl)).FontSize(12).TextColor(onOff(on, pal.accent, white)).SingleLine()
-					})
-					if btn.Clicked() {
-						a.preferNativeSubtitles(key)
-						a.ytSelectSubtitle(yp, i)
-					}
-				}
-			}
-			a.aiSubMenuItems(c, "yt-sub", func() { yp.subtitleOpen = false }, func() { a.ytSelectSubtitle(yp, -1) })
-			a.subtitleSizeRow(c, "ytsub-size")
-		})
-	}
-	if yp.audioOpen {
-		pop := ui.Column(c.Key("yt-aud-pop")).Absolute().Right(145).Bottom(62).Width(220).Padding(6).Gap(3).Radius(10).
-			Background(ui.RGBA(20, 22, 28, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.12)).ZIndex(24)
-		if pop.Hovered() {
-			hovered = true
-		}
-		activeID := yp.wantAudioTrackID
-		if activeID == "" {
-			activeID = yp.curAudioTrackID
-		}
-		pop.Children(func() {
-			for _, tr := range yp.audioTracks {
-				on := tr.ID != "" && tr.ID == activeID
-				lbl := ytAudioTrackLabel(tr)
-				btn := ui.ButtonBase(c.Key("ytaud:" + tr.ID)).Height(28).PaddingX(10).Radius(6).
-					Justify(ui.Start).AlignItems(ui.Center).FocusRing(false).Label(tl(lbl))
-				if on {
-					btn.Background(pal.accent.Alpha(0.25))
-				} else if btn.Hovered() {
-					btn.Background(ui.RGBA(255, 255, 255, 0.10))
-				}
-				btn.Children(func() {
-					ui.Text(c, tl(lbl)).FontSize(12.5).FontWeight(onOff(on, 600, 400)).TextColor(onOff(on, pal.accent, white)).SingleLine()
-				})
-				if btn.Clicked() {
-					a.ytSetAudioTrack(tr.ID)
-				}
-			}
-		})
-	}
-	if yp.volumeOpen {
-		pop := ui.Column(c.Key("yt-vol-pop")).Absolute().Right(52).Bottom(62).Width(144).Padding(10).Gap(8).Radius(10).
-			Background(ui.RGBA(20, 22, 28, 0.94)).Border(1, ui.RGBA(255, 255, 255, 0.12)).ZIndex(24)
-		if pop.Hovered() {
-			hovered = true
-		}
-		pop.Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, tl(fmt.Sprintf("音量 %d%%", int(math.Round(a.loudness()*100))))).FontSize(12).TextColor(white).Grow(1)
-				if ui.Button(c.Key("yt-mute-toggle"), tl(onOff(a.muted, "取消静音", "静音"))).Clicked() {
-					if a.volume == 0 && a.muted {
-						a.volume = 0.5
-					}
-					a.setVolume(a.volume, !a.muted)
-				}
-			})
-			vol := a.volume
-			if a.muted {
-				vol = 0
-			}
-			const knob, track = 12, 4
-			sl := ui.SliderBase(c.Key("yt-vol-slider"), &vol, 0, 1).FillWidth().Height(knob + 8).PaddingX(knob / 2).Step(0.01).
-				FocusRing(false).Label(tl("音量大小"))
-			if sl.Changed() {
-				a.setVolume(vol, vol <= 0.001)
-			}
-			accent := pal.accent
-			sl.Draw(func(p *ui.Painter, r ui.Rect) {
-				left, right := r.X+knob/2, r.X+r.W-knob/2
-				y := r.Y + (r.H-track)/2
-				x := left + (right-left)*float32(vol)
-				p.Fill(ui.Rect{X: left - track/2, Y: y, W: right - left + track, H: track}, ui.RGBA(255, 255, 255, 0.22), track/2)
-				p.Fill(ui.Rect{X: left - track/2, Y: y, W: x - left + track/2, H: track}, accent, track/2)
-				p.Fill(ui.Rect{X: x - knob/2, Y: r.Y + (r.H-knob)/2, W: knob, H: knob}, white, knob/2)
-			})
-		})
-	}
-	return hovered
 }
 
 // watchFootMaxHeight is how tall what reads under a player's stage, its
@@ -2303,13 +2229,21 @@ func (a *app) ytDrawer(c *ui.Context, y *ytApp, yp *ytPlayer, width float32) {
 		} else if yp.drawerTab == subPanelTab {
 			yp.drawerTab = ytDrawerTabComments
 		}
+		pick := func(idx int) {
+			yp.drawerTab = idx
+			if idx == ytDrawerTabComments && yp.comments != nil && !yp.comments.loaded && !yp.comments.loading && yp.comments.token != "" {
+				a.ytLoadComments(yp, true)
+			}
+		}
+		ids := make([]int, len(tabs))
+		for i, tb := range tabs {
+			ids[i] = tb.idx
+		}
+		panelTabKeys(a, c, ids, yp.drawerTab, pick)
 		ui.Row(c.Key("yt-drawer-tabs")).Height(42).PaddingX(14).Gap(onOff[float32](hasQueue || a.subPanel.sidebar, 10, 18)).AlignItems(ui.Center).Children(func() {
 			for _, tb := range tabs {
 				if a.biliUnderlineTab(c, "yt-dtab:"+tb.key, tb.label, yp.drawerTab == tb.idx) {
-					yp.drawerTab = tb.idx
-					if tb.idx == ytDrawerTabComments && yp.comments != nil && !yp.comments.loaded && !yp.comments.loading && yp.comments.token != "" {
-						a.ytLoadComments(yp, true)
-					}
+					pick(tb.idx)
 				}
 			}
 		})
@@ -2362,6 +2296,7 @@ func (a *app) ytDrawerVideos(c *ui.Context, y *ytApp, yp *ytPlayer, width float3
 		return
 	}
 	list.KeepOffset = true
+	a.scrollables.addList(list)
 	ui.List(c.Key(key), list, len(items), func(i int) {
 		v := items[i]
 		var cover *ui.Bitmap
@@ -2402,6 +2337,7 @@ func (a *app) ytDrawerChapters(c *ui.Context, yp *ytPlayer, width float32) {
 	chaps := yp.detail.Chapters
 	curSec := int(yp.at().Seconds())
 	yp.chapList.KeepOffset = true
+	a.scrollables.addList(&yp.chapList)
 	ui.List(c.Key("yt-chap-list"), &yp.chapList, len(chaps), func(i int) {
 		ch := chaps[i]
 		nextStart := math.MaxInt
@@ -2426,6 +2362,7 @@ func (a *app) ytDrawerComments(c *ui.Context, y *ytApp, yp *ytPlayer) {
 	}
 	n := len(cf.items)
 	cf.list.KeepOffset = true
+	a.scrollables.addList(&cf.list)
 	ui.List(c.Key("yt-cm-list"), &cf.list, n+1, func(i int) {
 		if i >= n-2 && cf.hasMore && !cf.loading && cf.err == "" && cf.cont != "" {
 			a.ytLoadComments(yp, false)
@@ -2458,8 +2395,8 @@ func (a *app) ytCommentItem(c *ui.Context, y *ytApp, yp *ytPlayer, cm yt.Comment
 			a.ytAvatar(c, y, cm.Avatar, cm.Author, cmAvatar)
 			ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 				ytCommenterLine(c, yp, cm, cmText-2)
-				a.ytCommentText(c, cm.Text, cmText)
-				ytCommentMeta(c, cm)
+				a.ytCommentText(c, ytCommentShown(yp, cm), cmText)
+				a.ytCommentMeta(c, yp, cm)
 				a.ytCommentReplies(c, y, yp, cm)
 			})
 		})
@@ -2489,10 +2426,20 @@ func (a *app) ytCommentText(c *ui.Context, text string, size float32) {
 	ui.Text(c, tl(text)).FontSize(size).LineHeight(cmLineHeight).TextColor(pal.text).Selectable()
 }
 
-// ytCommentMeta is when cm was written and its likes, as B 站's meta line.
-func ytCommentMeta(c *ui.Context, cm yt.Comment) {
+// ytCommentMeta is when cm was written, its 翻译 and its likes, as B 站's
+// meta line.
+func (a *app) ytCommentMeta(c *ui.Context, yp *ytPlayer, cm yt.Comment) {
 	ui.Row(c).Height(26).Gap(4).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, tl(cm.TimeText)).FontSize(cmSmall).TextColor(pal.faint).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+		if label := a.ytCommentTranslateLabel(yp, cm); label != "" {
+			tb := ui.ButtonBase(c.Key("yttr:" + cm.ID)).PaddingX(6).Height(26).Radius(6).Center().FocusRing(false).Label(tl(label))
+			tb.Children(func() {
+				ui.Text(c, tl(label)).FontSize(cmSmall).TextColor(onOff(tb.Hovered(), pal.text, pal.faint)).SingleLine()
+			})
+			if tb.Clicked() {
+				a.ytToggleCommentTranslation(yp, cm)
+			}
+		}
 		if cm.Likes != "" && cm.Likes != "0" {
 			ui.Row(c).Gap(4).PaddingX(6).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, iconThumb).Size(14, 14).TextColor(pal.faint)
@@ -2522,8 +2469,8 @@ func (a *app) ytCommentReplies(c *ui.Context, y *ytApp, yp *ytPlayer, cm yt.Comm
 				a.ytAvatar(c, y, rep.Avatar, rep.Author, cmReplyAvatar)
 				ui.Column(c).Gap(4).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 					ytCommenterLine(c, yp, rep, cmReplyText-2)
-					a.ytCommentText(c, rep.Text, cmReplyText)
-					ytCommentMeta(c, rep)
+					a.ytCommentText(c, ytCommentShown(yp, rep), cmReplyText)
+					a.ytCommentMeta(c, yp, rep)
 				})
 			})
 		}
@@ -2568,14 +2515,28 @@ func formatClock(d time.Duration) string {
 // Extension and a GPU that decodes it, through the muxed fMP4 bridge.
 func ytSupportsAV1Hardware() bool { return media.SABRSupportsAV1() }
 
+// av1StoreURL opens Microsoft's free "AV1 Video Extension" in the Store.
+const av1StoreURL = "ms-windows-store://pdp/?ProductId=9MVZQVXJBQ9V&mode=mini"
+
+// ytAV1Requirement is what this system needs to decode AV1, and so to play
+// YouTube's 2K and 4K (#1072).
+func ytAV1Requirement() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "显卡需能解码 AV1，并装有 AV1 视频扩展"
+	case "darwin":
+		return "需要 M3 或更新芯片的 Mac"
+	}
+	return "需要显卡能解码 AV1"
+}
+
 // ytQualities are the heights 固定画质 offers, 自动 first, as the quality
 // menu names them.
 var ytQualities = []int{0, 2160, 1440, 1080, 720, 480, 360, 240, 144}
 
-// ytSetQuality makes h the height every video starts at, the one playing
-// switching to it now (#128).
+// ytSetQuality switches the video playing to height h. The next one starts
+// at 设置's 默认画质 again (#758).
 func (a *app) ytSetQuality(h int) {
-	a.ytQuality = h
 	if a.yt == nil || a.yt.player == nil || a.yt.player.wantHeight == h {
 		return
 	}
@@ -2618,4 +2579,81 @@ func ytAudioHasOriginalLabel(name string) bool {
 // H.264 path Windows has played YouTube on all along.
 func ytPickAV1(allowAV1 bool, wantH int) bool {
 	return allowAV1 && (runtime.GOOS != "windows" || wantH > 1080)
+}
+
+// ytQualityItems is 清晰度's menu: 自动 and the heights the video comes in,
+// with why the height asked for does not play.
+func (a *app) ytQualityItems(c *ui.Context, yp *ytPlayer) {
+	if yp.wantHeight > 0 && yp.curHeight > 0 && !slices.Contains(yp.heights, yp.wantHeight) {
+		note := "本片没有 " + yt.QualityLabel(yp.wantHeight, 0) + "，已回退到 " + yt.QualityLabel(yp.curHeight, 0)
+		if slices.Contains(yp.av1Heights, yp.wantHeight) {
+			note = "本机不能硬解 AV1，" + yt.QualityLabel(yp.wantHeight, 0) + " 已回退到 " + yt.QualityLabel(yp.curHeight, 0)
+		}
+		ui.Text(c, tl(note)).FontSize(11).TextColor(vid.muted).Padding(4, 10, 4, 10)
+	}
+	pick := func(h int, label string) {
+		if choice(c, label, h == yp.wantHeight).Clicked() {
+			yp.qualityOpen = false
+			a.ytSetQuality(h)
+		}
+	}
+	pick(0, "自动")
+	for _, h := range yp.heights {
+		pick(h, yt.QualityLabel(h, 0))
+	}
+	if len(yp.av1Heights) == 0 {
+		return
+	}
+	ui.Text(c, tl(yt.QualityLabel(yp.av1Heights[0], 0)+" 需要 AV1 硬解："+ytAV1Requirement())).
+		FontSize(11).TextColor(vid.muted).Padding(4, 10, 4, 10)
+	if runtime.GOOS == "windows" {
+		store := choice(c, "安装 AV1 扩展", false)
+		if store.Clicked() {
+			yp.qualityOpen = false
+			_ = openExternalBrowser(av1StoreURL)
+		}
+	}
+}
+
+// ytSubtitleItems is 字幕's menu: off, the video's tracks with 双语, AI
+// subtitles, and their size.
+func (a *app) ytSubtitleItems(c *ui.Context, yp *ytPlayer) {
+	key := yp.aiSubKey()
+	if choice(c, "关闭字幕", !a.aiSub.on && yp.activeSubIdx < 0).Clicked() {
+		yp.subtitleOpen = false
+		a.setAISubEnabled(false)
+		a.ytSelectSubtitle(yp, -1)
+	}
+	if len(yp.subtitles) > 0 {
+		if choice(c.Key("ytsub:bi"), onOff(a.ytSubTransOnly, "  仅显示译文", "✓ 中英双语字幕"), false).Clicked() {
+			a.ytSubTransOnly = !a.ytSubTransOnly
+		}
+		ui.Box(c).FillWidth().Height(1).Margin(2, 6).Background(ui.RGBA(255, 255, 255, 0.12))
+		for i, tr := range yp.subtitles[:min(10, len(yp.subtitles))] {
+			label := tr.Name
+			if tr.Auto {
+				label += " (自动)"
+			}
+			if choice(c.Key(fmt.Sprintf("ytsub:%d", i)), label, !a.aiSub.on && yp.activeSubIdx == i).Clicked() {
+				yp.subtitleOpen = false
+				a.preferNativeSubtitles(key)
+				a.ytSelectSubtitle(yp, i)
+			}
+		}
+	}
+	a.aiSubMenuItems(c, "yt-sub", func() { yp.subtitleOpen = false }, func() { a.ytSelectSubtitle(yp, -1) })
+	a.subtitleSizeRow(c, "ytsub-size")
+}
+
+// ytAudioItems is 音轨's menu: the languages the video speaks.
+func (a *app) ytAudioItems(c *ui.Context, yp *ytPlayer) {
+	active := yp.wantAudioTrackID
+	if active == "" {
+		active = yp.curAudioTrackID
+	}
+	for _, tr := range yp.audioTracks {
+		if choice(c.Key("ytaud:"+tr.ID), ytAudioTrackLabel(tr), tr.ID != "" && tr.ID == active).Clicked() {
+			a.ytSetAudioTrack(tr.ID)
+		}
+	}
 }

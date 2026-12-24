@@ -92,10 +92,14 @@ import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.isDynamicPostCard
+import dev.margbug.mydouyin.tv.ui.designsystem.progressFillFor
+import dev.margbug.mydouyin.tv.ui.theme.Glyph
+import dev.margbug.mydouyin.tv.ui.theme.GlyphIcon
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
 import dev.margbug.mydouyin.tv.ui.theme.TvDims
 import dev.margbug.mydouyin.tv.ui.theme.accentOf
+import kotlinx.coroutines.delay
 
 val LocalIsTv = staticCompositionLocalOf { true }
 
@@ -531,15 +535,15 @@ internal fun marqueeText(text: String, style: TextStyle, measurer: TextMeasurer)
 @Composable
 private fun BoxScope.PickMark(picked: Boolean) {
     if (picked) Box(Modifier.matchParentSize().background(Color(0x66000000)))
-    Text(
-        if (picked) "✓" else "",
-        style = MaterialTheme.typography.labelLarge,
-        color = Color.White,
-        textAlign = TextAlign.Center,
-        modifier = Modifier.align(Alignment.TopStart).padding(8.dp).size(26.dp)
+    Box(
+        Modifier.align(Alignment.TopStart).padding(8.dp).size(26.dp)
             .background(if (picked) LocalAccent.current else Color(0x66000000), CircleShape)
-            .border(2.dp, Color.White, CircleShape),
-    )
+            .border(2.dp, Color.White, CircleShape)
+            .semantics { if (picked) stateDescription = PICKED_LABEL },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (picked) GlyphIcon(Glyph.Check, Color.White, size = 16.dp)
+    }
 }
 
 /** The badge (duration, 直播), score and watch progress drawn over a card's cover. */
@@ -547,7 +551,7 @@ private fun BoxScope.PickMark(picked: Boolean) {
 private fun BoxScope.CardCoverOverlays(card: MediaCard) {
     if (card.badge.isNotEmpty() || card.isLive) {
         Text(
-            if (card.isLive) "● 直播" else card.badge,
+            if (card.isLive) "直播" else card.badge,
             style = MaterialTheme.typography.labelSmall,
             color = Color.White,
             modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
@@ -556,23 +560,29 @@ private fun BoxScope.CardCoverOverlays(card: MediaCard) {
         )
     }
     if (card.score.isNotEmpty()) {
+        val scoreText = if (card.source == Mode.FANQIE && !card.score.endsWith("分")) "${card.score}分" else card.score
         Text(
-            card.score,
+            scoreText,
             style = MaterialTheme.typography.labelMedium,
             color = Color(0xFFFFC53D),
-            modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp)
+                .background(Color(0xB8000000), RoundedCornerShape(4.dp))
+                .padding(horizontal = 5.dp, vertical = 2.dp),
         )
     }
     val progress = card.progressSec.toFloat() / card.durationSec.coerceAtLeast(1)
     if (card.progressSec > 0 && card.durationSec > 0) {
         Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(Color(0x55FFFFFF))) {
-            Box(Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp).background(LocalAccent.current))
+            Box(Modifier.fillMaxWidth(progress.coerceIn(0f, 1f)).height(3.dp).background(progressFillFor(card.source, LocalAccent.current)))
         }
     }
 }
 
 /** What an episode played through reads as, beside its title (#773). */
 internal const val WATCHED_LABEL = "已看"
+
+/** What a card picked for batch delete reads as (#887). */
+internal const val PICKED_LABEL = "已选"
 
 /** Pill-shaped text button; [selected] keeps the accent fill when not focused (tabs, toggles). */
 @Composable
@@ -581,7 +591,7 @@ fun PillButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     selected: Boolean = false,
-    leading: String? = null,
+    leading: Glyph? = null,
     onFocus: ((Boolean) -> Unit)? = null,
     /** An episode played through: tinted and lettered in the accent, as desktop's 选集 (#773). */
     watched: Boolean = false,
@@ -604,17 +614,20 @@ fun PillButton(
             onFocus?.invoke(it)
         },
     ) {
-        Text(
-            listOfNotNull(leading, text).joinToString(" "),
-            style = if (focused) labelStyle.copy(fontWeight = FontWeight.Bold) else labelStyle,
-            color = when {
-                focused -> TvColors.focusPillText
-                watched && !selected -> accent
-                else -> TvColors.text
-            },
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
-        )
+        val ink = when {
+            focused -> TvColors.focusPillText
+            watched && !selected -> accent
+            else -> TvColors.text
+        }
+        Row(Modifier.padding(horizontal = 18.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (leading != null) GlyphIcon(leading, ink, Modifier.padding(end = 6.dp))
+            Text(
+                text,
+                style = if (focused) labelStyle.copy(fontWeight = FontWeight.Bold) else labelStyle,
+                color = ink,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -646,29 +659,30 @@ fun StatusMessage(
 }
 
 @Composable
-fun KeyHint(keys: String, label: String, onClick: (() -> Unit)? = null) {
+fun KeyHint(keys: String, label: String, glyph: Glyph? = null, onClick: (() -> Unit)? = null) {
     if (!LocalIsTv.current) return
     if (onClick == null) {
-        KeyHintLabel(keys, label)
+        KeyHintLabel(keys, label, glyph)
     } else {
         TvSurface(
             onClick = onClick,
             modifier = Modifier.focusProperties { canFocus = false },
             shape = RoundedCornerShape(4.dp),
             container = Color.Transparent,
-        ) { KeyHintLabel(keys, label) }
+        ) { KeyHintLabel(keys, label, glyph) }
     }
 }
 
+/** A keycap with [keys], or [glyph] drawn in it, then what it does. */
 @Composable
-private fun KeyHintLabel(keys: String, label: String) {
+private fun KeyHintLabel(keys: String, label: String, glyph: Glyph?) {
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            keys,
-            style = MaterialTheme.typography.labelSmall,
-            color = TvColors.text,
-            modifier = Modifier.background(TvColors.keycapBg, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp),
-        )
+        val keycap = Modifier.background(TvColors.keycapBg, RoundedCornerShape(4.dp)).padding(horizontal = 6.dp, vertical = 2.dp)
+        if (glyph != null) {
+            GlyphIcon(glyph, TvColors.text, keycap, size = 12.dp)
+        } else {
+            Text(keys, style = MaterialTheme.typography.labelSmall, color = TvColors.text, modifier = keycap)
+        }
         Text(" $label", style = MaterialTheme.typography.labelSmall, color = TvColors.textDim)
     }
 }
@@ -722,4 +736,30 @@ fun formatTime(sec: Long): String {
     val m = (s % 3600) / 60
     val ss = s % 60
     return if (h > 0) "%d:%02d:%02d".format(h, m, ss) else "%02d:%02d".format(m, ss)
+}
+
+/**
+ * An irreversible action asked for twice (#758: 清空 YouTube 观看记录): the first tap arms it and [content]
+ * shows [armedLabel]; a second within a few seconds runs [action], and otherwise it disarms.
+ */
+@Composable
+internal fun ConfirmTwice(
+    label: String,
+    armedLabel: String,
+    action: () -> Unit,
+    content: @Composable (label: String, armed: Boolean, tap: () -> Unit) -> Unit,
+) {
+    var armed by remember { mutableStateOf(false) }
+    LaunchedEffect(armed) {
+        if (armed) {
+            delay(4_000)
+            armed = false
+        }
+    }
+    content(if (armed) armedLabel else label, armed) {
+        if (armed) {
+            armed = false
+            action()
+        } else armed = true
+    }
 }

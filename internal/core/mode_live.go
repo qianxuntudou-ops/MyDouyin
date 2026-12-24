@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"douyin/internal/bili"
@@ -72,8 +73,9 @@ const (
 
 type liveMode struct {
 	base
-	e     *env
-	proxy netproxy.Resolver // the overseas proxy (SetProxy)
+	e             *env
+	proxy         netproxy.Resolver // the overseas proxy (SetProxy)
+	overseasProxy atomic.Bool
 	// overseasMedia streams the overseas platforms' media through proxy.
 	overseasMedia *http.Client
 	hub           *livehub.Hub
@@ -88,7 +90,7 @@ func newLiveMode(e *env) (adapter, error) {
 		dyPages: newCursorPages[dy.Video](),
 	}
 	if e.settings != nil {
-		_ = m.proxy.Set(e.settings.Get().ProxyURL)
+		_ = m.SetProxy(e.settings.Get().ProxyURL)
 	}
 	m.overseasMedia = &http.Client{Transport: netproxy.NewTransport(m.proxy.Proxy)}
 
@@ -122,15 +124,21 @@ func newLiveMode(e *env) (adapter, error) {
 	if e.profileDir != "" {
 		followsPath = filepath.Join(e.profileDir, "live-follows.json")
 	}
+	douyuCookiePath := ""
+	if e.profileDir != "" {
+		douyuCookiePath = filepath.Join(e.profileDir, "douyu-cookies.json")
+	}
 	lh, err := livehub.New(livehub.Config{
-		HTTPClient:         newLiveHTTPClient(nil),
-		OverseasHTTPClient: newLiveHTTPClient(&m.proxy),
-		FollowsPath:        followsPath,
-		HuyaCookies:        func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "huya-cookies.json")) },
-		DouyuCookies:       func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "douyu-cookies.json")) },
-		Bili:               biliSvc,
-		Douyin:             dyCli,
-		DouyinWSSign:       m.signDouyinWS,
+		HTTPClient:            newLiveHTTPClient(nil),
+		OverseasHTTPClient:    newLiveHTTPClient(&m.proxy),
+		FollowsPath:           followsPath,
+		HuyaCookies:           func() string { return readLiveCookieHeader(filepath.Join(e.profileDir, "huya-cookies.json")) },
+		DouyuCookies:          func() string { return readLiveCookieHeader(douyuCookiePath) },
+		DouyuCookiesUpdated:   func(cs []*http.Cookie) { mergeLiveCookieFile(douyuCookiePath, cs, ".douyu.com") },
+		DouyuCookiesUpdatedAt: func() time.Time { return liveCookieFileModTime(douyuCookiePath) },
+		Bili:                  biliSvc,
+		Douyin:                dyCli,
+		DouyinWSSign:          m.signDouyinWS,
 	})
 	if err != nil {
 		return nil, err
@@ -145,7 +153,11 @@ func (m *liveMode) Info(context.Context) ModeInfo {
 }
 
 func (m *liveMode) SetProxy(raw string) error {
-	return m.proxy.Set(raw)
+	if err := m.proxy.Set(raw); err != nil {
+		return err
+	}
+	m.overseasProxy.Store(strings.TrimSpace(raw) != "")
+	return nil
 }
 
 func (m *liveMode) Trim() {
@@ -239,6 +251,21 @@ func encodeLiveRoomID(p live.Platform, roomID string) string {
 	return string(p) + ":" + strings.TrimSpace(roomID)
 }
 
+// The shared follow store can also contain channels playable only on desktop.
+func isTVLivePlatform(p live.Platform) bool {
+	return live.IsLivePlatform(p) && !live.IsDesktopOnly(p)
+}
+
+func isDesktopLiveInput(raw string) bool {
+	if prefix, _, ok := strings.Cut(raw, ":"); ok {
+		p := live.Platform(strings.ToLower(strings.TrimSpace(prefix)))
+		if live.IsLivePlatform(p) {
+			return live.IsDesktopOnly(p)
+		}
+	}
+	return live.IsDesktopOnly(live.ParseInput(raw, "").Platform)
+}
+
 func parseLiveRoomID(id string) (live.Platform, string, error) {
 	pRaw, rid, ok := strings.Cut(strings.TrimSpace(id), ":")
 	if !ok {
@@ -246,7 +273,7 @@ func parseLiveRoomID(id string) (live.Platform, string, error) {
 	}
 	p := live.Platform(strings.ToLower(strings.TrimSpace(pRaw)))
 	rid = strings.TrimSpace(rid)
-	if !live.IsLivePlatform(p) || rid == "" {
+	if !isTVLivePlatform(p) || rid == "" {
 		return "", "", errBadRequest("不支持的直播平台或房间号：" + id)
 	}
 	return p, rid, nil
@@ -273,7 +300,7 @@ func (m *liveMode) resolveRoomTarget(ctx context.Context, id string, extra map[s
 }
 
 func isPlayableParsedLive(p live.ParsedInput) bool {
-	if !p.OK || !live.IsLivePlatform(p.Platform) || strings.TrimSpace(p.RoomID) == "" {
+	if !p.OK || !isTVLivePlatform(p.Platform) || strings.TrimSpace(p.RoomID) == "" {
 		return false
 	}
 	if p.Platform == live.PlatformDouyin && strings.EqualFold(strings.TrimSpace(p.RoomID), "home") {
@@ -350,7 +377,7 @@ func (m *liveMode) Channels(context.Context) ([]ChannelTab, error) {
 		channels := fs.List()
 		populated := make(map[string]bool)
 		for _, ch := range channels {
-			if live.IsLivePlatform(ch.Platform) && strings.TrimSpace(ch.Group) != "" && ch.Group != "全部" {
+			if isTVLivePlatform(ch.Platform) && strings.TrimSpace(ch.Group) != "" && ch.Group != "全部" {
 				populated[ch.Group] = true
 			}
 		}
@@ -430,45 +457,105 @@ func (m *liveMode) feedRecDouyin(ctx context.Context, cursor string) (FeedPage, 
 	return FeedPage{Items: items, NextCursor: next, HasMore: next != ""}, nil
 }
 
-func (m *liveMode) feedFollowed(ctx context.Context, tab, group string) (FeedPage, error) {
-	fs := m.hub.Follows()
-	if fs == nil {
-		return FeedPage{Items: []MediaCard{}}, nil
+func liveTabMatchesPlatform(tab string, p live.Platform) bool {
+	switch tab {
+	case liveChHuya:
+		return p == live.PlatformHuya
+	case liveChDouyu:
+		return p == live.PlatformDouyu
+	case liveChBili:
+		return p == live.PlatformBili
+	case liveChDouyin:
+		return p == live.PlatformDouyin
+	default:
+		return true
 	}
-	all := fs.List()
+}
+
+func (m *liveMode) feedFollowed(ctx context.Context, tab, group string) (FeedPage, error) {
+	var all []live.Channel
+	var groups []string
+	if fs := m.hub.Follows(); fs != nil {
+		all = fs.List()
+		groups = fs.Groups()
+	}
 	filtered := make([]live.Channel, 0, len(all))
 	for _, ch := range all {
-		if !live.IsLivePlatform(ch.Platform) {
+		if !isTVLivePlatform(ch.Platform) {
 			continue
 		}
 		if group != "" && ch.Group != group {
 			continue
 		}
-		switch tab {
-		case liveChHuya:
-			if ch.Platform != live.PlatformHuya {
-				continue
-			}
-		case liveChDouyu:
-			if ch.Platform != live.PlatformDouyu {
-				continue
-			}
-		case liveChBili:
-			if ch.Platform != live.PlatformBili {
-				continue
-			}
-		case liveChDouyin:
-			if ch.Platform != live.PlatformDouyin {
-				continue
-			}
+		if !liveTabMatchesPlatform(tab, ch.Platform) {
+			continue
 		}
 		filtered = append(filtered, ch)
 	}
-	if len(filtered) == 0 {
+	wantAccountFollows := m.hub != nil && tab != liveChHuya
+	if len(filtered) == 0 && !wantAccountFollows {
 		return FeedPage{Items: []MediaCard{}}, nil
 	}
 
-	statuses := m.hub.CheckStatuses(ctx, filtered)
+	var (
+		statuses map[string]live.RoomStatus
+		acctRes  []live.AccountFollows
+		wg       sync.WaitGroup
+	)
+	if len(filtered) > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			statuses = m.hub.CheckStatuses(ctx, filtered)
+		}()
+	}
+	if wantAccountFollows {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			acctRes = m.hub.AccountFollows(ctx)
+		}()
+	}
+	wg.Wait()
+
+	key := func(p live.Platform, roomID string) string {
+		return live.ChannelDedupKey(live.Channel{Platform: p, RoomID: roomID})
+	}
+	acctByKey := map[string]live.RoomStatus{}
+	for _, af := range acctRes {
+		if af.Sync != live.FollowSynced {
+			continue
+		}
+		for _, st := range af.Rooms {
+			rid := strings.TrimSpace(st.RoomID)
+			if !isTVLivePlatform(st.Platform) || rid == "" {
+				continue
+			}
+			if st.State == "" {
+				st.State = live.StateLive
+			}
+			acctByKey[key(st.Platform, rid)] = st
+			if realID := strings.TrimSpace(st.RealRoomID); realID != "" {
+				acctByKey[key(st.Platform, realID)] = st
+			}
+		}
+	}
+
+	have := make(map[string]bool, len(all)*2)
+	for _, ch := range all {
+		if !isTVLivePlatform(ch.Platform) {
+			continue
+		}
+		have[key(ch.Platform, ch.RoomID)] = true
+		st, ok := statuses[ch.ID]
+		if !ok {
+			st = statuses[encodeLiveRoomID(ch.Platform, ch.RoomID)]
+		}
+		if realID := strings.TrimSpace(st.RealRoomID); realID != "" {
+			have[key(ch.Platform, realID)] = true
+		}
+	}
+
 	type entry struct {
 		ch live.Channel
 		st live.RoomStatus
@@ -482,10 +569,58 @@ func (m *liveMode) feedFollowed(ctx context.Context, tab, group string) (FeedPag
 		if st.Platform == "" {
 			st = live.RoomStatus{Platform: ch.Platform, RoomID: ch.RoomID, State: live.StateOffline}
 		}
+		if st.State == live.StateUnknown {
+			if ast, ok := acctByKey[key(ch.Platform, ch.RoomID)]; ok {
+				st = ast
+			}
+		}
 		if tab == liveChLive && st.State != live.StateLive {
 			continue
 		}
 		entries = append(entries, entry{ch: ch, st: st})
+	}
+
+	for _, af := range acctRes {
+		if af.Sync != live.FollowSynced {
+			continue
+		}
+		for _, st := range af.Rooms {
+			rid := strings.TrimSpace(st.RoomID)
+			if !isTVLivePlatform(st.Platform) || rid == "" || !liveTabMatchesPlatform(tab, st.Platform) {
+				continue
+			}
+			if st.State == "" {
+				st.State = live.StateLive
+			}
+			if tab == liveChLive && st.State != live.StateLive {
+				continue
+			}
+			k := key(st.Platform, rid)
+			realKey := ""
+			if realID := strings.TrimSpace(st.RealRoomID); realID != "" {
+				realKey = key(st.Platform, realID)
+			}
+			if have[k] || (realKey != "" && have[realKey]) {
+				continue
+			}
+			matchedGroup := firstNonEmptyString(live.MatchGroup(st.Category, st.Title, st.Anchor, groups), "综合")
+			if group != "" && matchedGroup != group {
+				continue
+			}
+			have[k] = true
+			if realKey != "" {
+				have[realKey] = true
+			}
+			ch := live.Channel{
+				FromAccount: true,
+				Platform:    st.Platform,
+				RoomID:      rid,
+				Name:        firstNonEmptyString(st.Anchor, st.Title, livePlatformLabel(st.Platform)+" "+rid),
+				Group:       matchedGroup,
+				URL:         live.CanonicalURL(st.Platform, rid),
+			}
+			entries = append(entries, entry{ch: ch, st: st})
+		}
 	}
 
 	slices.SortStableFunc(entries, func(a, b entry) int {
@@ -533,9 +668,10 @@ func (m *liveMode) statusCard(p live.Platform, roomID string, st live.RoomStatus
 		state = live.StateOffline
 	}
 	extra := map[string]any{
-		"platform": string(p),
-		"roomId":   rid,
-		"state":    string(state),
+		"platform":   string(p),
+		"roomId":     rid,
+		"state":      string(state),
+		"liveStatus": string(state),
 	}
 	if chGroup != "" {
 		extra["group"] = chGroup
@@ -553,7 +689,7 @@ func (m *liveMode) statusCard(p live.Platform, roomID string, st live.RoomStatus
 		CoverFormat: "auto",
 		Aspect:      Aspect16x9,
 		Badge:       liveBadge(p, state),
-		IsLive:      true,
+		IsLive:      state == live.StateLive,
 		Extra:       extra,
 	}
 }
@@ -583,11 +719,13 @@ func (m *liveMode) biliRoomCard(r bili.LiveRoom) MediaCard {
 		CoverFormat: "auto",
 		Aspect:      Aspect16x9,
 		Badge:       liveBadge(live.PlatformBili, state),
-		IsLive:      true,
+		IsLive:      state == live.StateLive,
 		Extra: map[string]any{
-			"platform": "bilibili",
-			"roomId":   rid,
-			"group":    "B站热门",
+			"platform":   "bilibili",
+			"roomId":     rid,
+			"state":      string(state),
+			"liveStatus": string(state),
+			"group":      "B站热门",
 		},
 	}
 }
@@ -616,28 +754,73 @@ func (m *liveMode) douyinVideoLiveCard(v dy.Video) (MediaCard, bool) {
 		CoverFormat: "auto",
 		Aspect:      Aspect16x9,
 		Badge:       liveBadge(live.PlatformDouyin, state),
-		IsLive:      true,
+		IsLive:      state == live.StateLive,
 		Extra: map[string]any{
-			"platform": "douyin",
-			"roomId":   webRID,
-			"group":    "抖音热门",
+			"platform":   "douyin",
+			"roomId":     webRID,
+			"state":      string(state),
+			"liveStatus": string(state),
+			"group":      "抖音热门",
 		},
 	}, true
 }
 
+func (m *liveMode) searchRoomCard(r live.SearchRoom) MediaCard {
+	rid := strings.TrimSpace(r.RoomID)
+	author := firstNonEmptyString(r.Anchor, livePlatformLabel(r.Platform)+" "+rid)
+	title := firstNonEmptyString(r.Title, author)
+	sub := strings.TrimSpace(r.Category)
+	if hot := strings.TrimSpace(r.OnlineText); hot != "" {
+		if !strings.HasSuffix(hot, "人气") {
+			hot += "人气"
+		}
+		sub = strings.TrimPrefix(sub+" · "+hot, " · ")
+	} else if r.Online > 0 {
+		sub = strings.TrimPrefix(sub+" · "+adaptCount(r.Online)+"人气", " · ")
+	}
+	rawCover := normalizeLiveCoverURL(firstNonEmptyString(r.Cover, r.Avatar))
+	state := r.State
+	if state == "" {
+		state = live.StateOffline
+	}
+	extra := map[string]any{
+		"platform":   string(r.Platform),
+		"roomId":     rid,
+		"state":      string(state),
+		"liveStatus": string(state),
+	}
+	if rawCover != "" {
+		extra["rawCover"] = rawCover
+	}
+	return MediaCard{
+		Source:      ModeLive,
+		ID:          encodeLiveRoomID(r.Platform, rid),
+		Title:       title,
+		Subtitle:    sub,
+		Author:      author,
+		Cover:       m.e.ImageURL(ModeLive, rawCover),
+		CoverFormat: "auto",
+		Aspect:      Aspect16x9,
+		Badge:       liveBadge(r.Platform, state),
+		IsLive:      state == live.StateLive,
+		Extra:       extra,
+	}
+}
+
 func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection, error) {
 	q = strings.TrimSpace(q)
-	if q == "" {
+	if q == "" || isDesktopLiveInput(q) {
 		return SearchSection{Source: ModeLive, Label: modeMeta[ModeLive].Label, Items: []MediaCard{}}, nil
 	}
 
 	seen := map[string]bool{}
 	var items []MediaCard
 	appendCard := func(c MediaCard) {
-		if c.ID == "" || seen[c.ID] {
+		key := strings.ToLower(strings.TrimSpace(c.ID))
+		if key == "" || seen[key] {
 			return
 		}
-		seen[c.ID] = true
+		seen[key] = true
 		items = append(items, c)
 	}
 
@@ -676,7 +859,7 @@ func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection,
 			qLower := strings.ToLower(q)
 			var matched []live.Channel
 			for _, ch := range fs.List() {
-				if !live.IsLivePlatform(ch.Platform) {
+				if !isTVLivePlatform(ch.Platform) {
 					continue
 				}
 				if strings.Contains(strings.ToLower(ch.Name), qLower) ||
@@ -699,19 +882,26 @@ func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection,
 		}
 	}
 
-	// 2. Concurrent keyword search across Bilibili Live and Douyin Live.
+	// 2. Concurrent keyword search across Bilibili, Douyin, and livehub providers
+	// (Huya, Douyu, plus Twitch when an overseas proxy is configured) on page 1;
+	// subsequent pages continue paging Bilibili and Douyin without repeating hub results.
 	page, dyCursor := parseLiveSearchCursor(cursor)
 	var (
-		wg       sync.WaitGroup
-		biliList []bili.LiveRoom
-		biliMore bool
-		biliErr  error
-		dyList   []dy.Video
-		dyNext   string
-		dySearch error
+		wg          sync.WaitGroup
+		biliQueried bool
+		biliList    []bili.LiveRoom
+		biliMore    bool
+		biliErr     error
+		dyQueried   bool
+		dyList      []dy.Video
+		dyNext      string
+		dySearch    error
+		hubLists    [][]live.SearchRoom
+		hubErrs     []error
 	)
 
 	if m.bili != nil && (cursor == "" || page > 0) {
+		biliQueried = true
 		bPage := max(1, page)
 		wg.Add(1)
 		go func() {
@@ -726,6 +916,7 @@ func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection,
 	}
 
 	if m.dy != nil && (cursor == "" || dyCursor != "") {
+		dyQueried = true
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -735,21 +926,137 @@ func (m *liveMode) Search(ctx context.Context, q, cursor string) (SearchSection,
 		}()
 	}
 
+	if cursor == "" && m.hub != nil {
+		hubPlatforms := []live.Platform{live.PlatformHuya, live.PlatformDouyu}
+		if m.overseasProxy.Load() {
+			hubPlatforms = append(hubPlatforms, live.PlatformTwitch)
+		}
+		hubLists = make([][]live.SearchRoom, len(hubPlatforms))
+		hubErrs = make([]error, len(hubPlatforms))
+		for i, plat := range hubPlatforms {
+			wg.Add(1)
+			go func(idx int, p live.Platform) {
+				defer wg.Done()
+				pctx := ctx
+				var cancel context.CancelFunc
+				if p == live.PlatformTwitch {
+					pctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+					defer cancel()
+				}
+				hubLists[idx], hubErrs[idx] = m.hub.Search(pctx, q, p)
+			}(i, plat)
+		}
+	}
+
 	wg.Wait()
 
-	for _, r := range biliList {
-		if r.RoomID > 0 {
-			appendCard(m.biliRoomCard(r))
+	type searchCard struct {
+		card  MediaCard
+		state live.LiveState
+	}
+	streams := make([][]searchCard, 0, 2+len(hubLists))
+	if len(biliList) > 0 {
+		bCards := make([]searchCard, 0, len(biliList))
+		for _, r := range biliList {
+			if r.RoomID <= 0 {
+				continue
+			}
+			st := live.StateOffline
+			switch r.LiveStatus {
+			case 1:
+				st = live.StateLive
+			case 2:
+				st = live.StateReplay
+			}
+			bCards = append(bCards, searchCard{card: m.biliRoomCard(r), state: st})
+		}
+		if len(bCards) > 0 {
+			streams = append(streams, bCards)
 		}
 	}
-	for _, v := range dyList {
-		if c, ok := m.douyinVideoLiveCard(v); ok {
-			appendCard(c)
+	if len(dyList) > 0 {
+		dCards := make([]searchCard, 0, len(dyList))
+		for _, v := range dyList {
+			if c, ok := m.douyinVideoLiveCard(v); ok {
+				st := live.StateLive
+				if v.Live.Ended {
+					st = live.StateOffline
+				}
+				dCards = append(dCards, searchCard{card: c, state: st})
+			}
+		}
+		if len(dCards) > 0 {
+			streams = append(streams, dCards)
+		}
+	}
+	for _, list := range hubLists {
+		if len(list) == 0 {
+			continue
+		}
+		hCards := make([]searchCard, 0, len(list))
+		for _, r := range list {
+			if !isTVLivePlatform(r.Platform) || strings.TrimSpace(r.RoomID) == "" {
+				continue
+			}
+			hCards = append(hCards, searchCard{card: m.searchRoomCard(r), state: r.State})
+		}
+		if len(hCards) > 0 {
+			streams = append(streams, hCards)
 		}
 	}
 
-	if len(items) == 0 && biliErr != nil && dySearch != nil {
-		return SearchSection{}, biliErr
+	var liveCards, otherCards []MediaCard
+	maxLen := 0
+	for _, s := range streams {
+		if len(s) > maxLen {
+			maxLen = len(s)
+		}
+	}
+	for col := range maxLen {
+		for _, s := range streams {
+			if col >= len(s) {
+				continue
+			}
+			sc := s[col]
+			if sc.state == live.StateLive || sc.state == live.StateReplay {
+				liveCards = append(liveCards, sc.card)
+			} else {
+				otherCards = append(otherCards, sc.card)
+			}
+		}
+	}
+	for _, c := range liveCards {
+		appendCard(c)
+	}
+	for _, c := range otherCards {
+		appendCard(c)
+	}
+
+	queried := 0
+	failed := 0
+	var firstErr error
+	recordErr := func(err error) {
+		if err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if biliQueried {
+		queried++
+		recordErr(biliErr)
+	}
+	if dyQueried {
+		queried++
+		recordErr(dySearch)
+	}
+	for _, err := range hubErrs {
+		queried++
+		recordErr(err)
+	}
+	if len(items) == 0 && queried > 0 && failed == queried {
+		return SearchSection{}, firstErr
 	}
 	if items == nil {
 		items = []MediaCard{}
@@ -942,7 +1249,7 @@ func (m *liveMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest) 
 		QualityID:    strings.TrimSpace(req.Quality),
 		LineID:       lineID,
 		AutoHighest:  strings.TrimSpace(req.Quality) == "",
-		SupportsHEVC: true,
+		SupportsHEVC: !media.NoHEVC(),
 	})
 	if err != nil {
 		return PlaySession{}, ErrUpstream(err)
@@ -1243,6 +1550,53 @@ func readLiveCookieHeader(path string) string {
 		return ""
 	}
 	return hdr
+}
+
+func liveCookieFileModTime(path string) time.Time {
+	if path == "" {
+		return time.Time{}
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return time.Time{}
+	}
+	return st.ModTime()
+}
+
+var liveCookieFileMu sync.Mutex
+
+func mergeLiveCookieFile(path string, incoming []*http.Cookie, defaultDomain string) {
+	if path == "" || len(incoming) == 0 {
+		return
+	}
+	liveCookieFileMu.Lock()
+	defer liveCookieFileMu.Unlock()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var list []dy.Cookie
+	if json.Unmarshal(bytes.TrimSpace(raw), &list) != nil || len(list) == 0 {
+		_, hdr, _, perr := parseLiveCookiePayload(raw)
+		if perr != nil || hdr == "" {
+			return
+		}
+		for part := range strings.SplitSeq(hdr, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+			k, v = strings.TrimSpace(k), strings.Trim(strings.TrimSpace(v), `"`)
+			if ok && k != "" && v != "" {
+				list = append(list, dy.Cookie{Name: k, Value: v, Domain: defaultDomain, Path: "/"})
+			}
+		}
+	}
+	merged, changed := livehub.MergeDYCookies(list, incoming, defaultDomain, time.Now())
+	if !changed {
+		return
+	}
+	if data, err := json.MarshalIndent(merged, "", "  "); err == nil {
+		_ = writeFileAtomic(path, data)
+	}
 }
 
 func parseLiveAuthImport(raw []byte) (live.Platform, string, []byte, error) {

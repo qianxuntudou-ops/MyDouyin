@@ -84,6 +84,7 @@ var (
 	ErrUnavailable          = errors.New("fq: upstream unavailable")
 	ErrReportCooling        = errors.New("fq: cloud progress report cooling down")
 	ErrToneNotFound         = errors.New("fq: audio tone not available for this book")
+	ErrNoChapterAudio       = errors.New("fq: chapter has no prebuilt audio for this tone")
 	ErrNoAudioTimePoint     = errors.New("fq: no audio timepoint data")
 	ErrNoAudioProduct       = errors.New("fq: book has no official audio product")
 	ErrStreamTTSAccountGate = errors.New("fq: stream tts requires signed-in account")
@@ -115,6 +116,10 @@ type Config struct {
 	// Secrets stores the Fanqie web session cookie payload. Defaults to an
 	// in-memory store when nil.
 	Secrets SecretStore
+
+	// Paused reports 无痕模式 (#1151). While it is on, reading keeps its place
+	// in memory only: the shelf file and the cloud hear nothing of it.
+	Paused func() bool
 
 	// Sidecar configures an optional external HTTP chapter resolver.
 	Sidecar SidecarConfig
@@ -238,43 +243,63 @@ type ChapterMeta struct {
 
 // Directory holds the parsed table of contents for a book.
 type Directory struct {
-	BookID      string        `json:"book_id"`
-	SourceID    string        `json:"source_id,omitempty"`
-	AllItemIDs  []string      `json:"all_item_ids,omitempty"`
-	VolumeNames []string      `json:"volume_names,omitempty"`
-	Volumes     []Volume      `json:"volumes,omitempty"`
-	Chapters    []ChapterMeta `json:"chapters"`
-	FetchedAt   time.Time     `json:"fetched_at,omitempty"`
-	Cached      bool          `json:"cached,omitempty"`
-	SourceName  string        `json:"source_name,omitempty"`
+	BookID         string        `json:"book_id"`
+	SourceID       string        `json:"source_id,omitempty"`
+	CreationStatus string        `json:"creation_status,omitempty"`
+	AllItemIDs     []string      `json:"all_item_ids,omitempty"`
+	VolumeNames    []string      `json:"volume_names,omitempty"`
+	Volumes        []Volume      `json:"volumes,omitempty"`
+	Chapters       []ChapterMeta `json:"chapters"`
+	FetchedAt      time.Time     `json:"fetched_at,omitempty"`
+	Cached         bool          `json:"cached,omitempty"`
+	SourceName     string        `json:"source_name,omitempty"`
 }
 
 // ChapterContent holds sanitized plain-text paragraphs for a single chapter.
 // Raw HTML never leaves internal/fq.
 type ChapterContent struct {
-	BookID           string    `json:"book_id"`
-	ItemID           string    `json:"item_id"`
-	SourceID         string    `json:"source_id,omitempty"`
-	Title            string    `json:"title"`
-	BookName         string    `json:"book_name,omitempty"`
-	Author           string    `json:"author,omitempty"`
-	Order            int       `json:"order,omitempty"`
-	RealOrder        int       `json:"real_order,omitempty"`
-	PrevItemID       string    `json:"prev_item_id,omitempty"`
-	NextItemID       string    `json:"next_item_id,omitempty"`
-	Paragraphs       []string  `json:"paragraphs"`
-	ParagraphIndices []int     `json:"paragraph_indices,omitempty"`
-	Locked           bool      `json:"locked,omitempty"`
-	NeedPay          int       `json:"need_pay,omitempty"`
-	PaidPublication  bool      `json:"paid_publication,omitempty"`
-	PaidStory        bool      `json:"paid_story,omitempty"`
-	LockReason       string    `json:"lock_reason,omitempty"`
-	FontID           string    `json:"font_id,omitempty"`
-	FontUnmapped     bool      `json:"font_unmapped,omitempty"`
-	RawFontURL       string    `json:"raw_font_url,omitempty"`
-	SourceName       string    `json:"source_name,omitempty"`
-	Cached           bool      `json:"cached,omitempty"`
-	FetchedAt        time.Time `json:"fetched_at,omitempty"`
+	BookID           string   `json:"book_id"`
+	ItemID           string   `json:"item_id"`
+	SourceID         string   `json:"source_id,omitempty"`
+	Title            string   `json:"title"`
+	BookName         string   `json:"book_name,omitempty"`
+	Author           string   `json:"author,omitempty"`
+	Order            int      `json:"order,omitempty"`
+	RealOrder        int      `json:"real_order,omitempty"`
+	PrevItemID       string   `json:"prev_item_id,omitempty"`
+	NextItemID       string   `json:"next_item_id,omitempty"`
+	Paragraphs       []string `json:"paragraphs"`
+	ParagraphIndices []int    `json:"paragraph_indices,omitempty"`
+	// Images are pictures standing in empty paragraphs, by paragraph index.
+	// InlineImages are pictures inside a paragraph's text (rare characters a
+	// book has no glyph for), one for each U+FFFC in it, in order.
+	InlineImages    map[int][]ChapterImage `json:"inline_images,omitempty"`
+	Images          map[int]ChapterImage   `json:"images,omitempty"`
+	Locked          bool                   `json:"locked,omitempty"`
+	NeedPay         int                    `json:"need_pay,omitempty"`
+	PaidPublication bool                   `json:"paid_publication,omitempty"`
+	PaidStory       bool                   `json:"paid_story,omitempty"`
+	LockReason      string                 `json:"lock_reason,omitempty"`
+	FontID          string                 `json:"font_id,omitempty"`
+	FontUnmapped    bool                   `json:"font_unmapped,omitempty"`
+	RawFontURL      string                 `json:"raw_font_url,omitempty"`
+	SourceName      string                 `json:"source_name,omitempty"`
+	// Format is chapterFormat as the app channel read it; one cached by an
+	// older reader is read again.
+	Format    int       `json:"format,omitempty"`
+	Cached    bool      `json:"cached,omitempty"`
+	FetchedAt time.Time `json:"fetched_at,omitempty"`
+}
+
+// chapterFormat is what the app channel reads of a chapter: 1 keeps its
+// pictures (#1218).
+const chapterFormat = 1
+
+// ChapterImage is a picture in a chapter; Ratio is its height over its
+// width, 0 when the source does not say.
+type ChapterImage struct {
+	URL   string  `json:"url"`
+	Ratio float64 `json:"ratio,omitempty"`
 }
 
 // RankBoard is a single ranked or curated book list.
@@ -358,6 +383,12 @@ type CloudProgressUpload struct {
 	ReadAt         time.Time
 }
 
+// ShelfGroup records Fanqie membership. An empty ID means ungrouped, a nil group means unknown.
+type ShelfGroup struct {
+	ID   string `json:"id,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
 // ShelfItem tracks bookshelf membership and reading progress for one book.
 type ShelfItem struct {
 	BookID         string         `json:"book_id"`
@@ -368,12 +399,16 @@ type ShelfItem struct {
 	Category       string         `json:"category,omitempty"`
 	Score          string         `json:"score,omitempty"`
 	ChapterTotal   int            `json:"chapter_total,omitempty"`
+	HasUpdate      bool           `json:"has_update,omitempty"`
+	Finished       bool           `json:"finished,omitempty"`
 	LastItemID     string         `json:"last_item_id,omitempty"`
 	LastTitle      string         `json:"last_title,omitempty"`
 	LastOrder      int            `json:"last_order,omitempty"`
 	ParagraphIndex int            `json:"paragraph_index,omitempty"`
 	ScrollOffset   float64        `json:"scroll_offset,omitempty"`
 	InShelf        bool           `json:"in_shelf"`
+	Group          *ShelfGroup    `json:"group,omitempty"`
+	RecentHidden   bool           `json:"recent_hidden,omitempty"`
 	AddedAt        time.Time      `json:"added_at,omitempty"`
 	UpdatedAt      time.Time      `json:"updated_at,omitempty"`
 	LastReadAt     time.Time      `json:"last_read_at,omitempty"`

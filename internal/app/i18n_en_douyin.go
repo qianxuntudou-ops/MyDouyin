@@ -2,6 +2,10 @@ package app
 
 // enTextDouyin: Douyin and TikTok UI, comments, accounts, live rooms, and API messages.
 var enTextDouyin = map[string]string{
+	// app.go: a comment's like turning (#967)
+	"已赞评论":   "Comment liked",
+	"已取消评论赞": "Comment unliked",
+
 	// hub_ui.go
 	"缺少有效的直播间编号":    "Missing or invalid live room ID",
 	"抖音尚未连接，请稍后重试":  "Douyin isn't connected yet. Try again later.",
@@ -41,6 +45,7 @@ var enTextDouyin = map[string]string{
 	"登录抖音后选择收藏夹":        "Sign in to Douyin to choose a favorites folder",
 	"读取收藏夹":             "Load favorites folders",
 	"正在读取收藏夹…":          "Loading favorites folders…",
+	"收藏夹读取失败":           "Couldn't load favorites folders",
 	"读取失败，移开后重新悬停重试":    "Couldn't load. Move away and hover again to retry",
 	"还没有自建收藏夹":          "No custom favorites folders yet",
 	"保存":                "Save",
@@ -166,7 +171,9 @@ var enTextDouyin = map[string]string{
 	"正在加载群聊…":    "Loading group chat…",
 	"暂时读不到群聊详情，可以到抖音网页查看。": "Couldn't load group chat details right now. You can view them on the Douyin website.",
 	"%s · %d 人": "%s · %d members",
-	"共创 %d":     "%d co-creators",
+	"共创 · %d人":  "Co-created · %d",
+	"主作者":       "Author",
+	"共创":        "Co-creator",
 	"查看共创作者":    "Show co-creators",
 	"收起共创作者":    "Hide co-creators",
 	"群主 · %s":   "Owner · %s",
@@ -376,7 +383,14 @@ var enTextDouyin = map[string]string{
 	"图片上传失败（传图 %d：%s）":   "Image upload failed (upload %d: %s)",
 	"图片上传失败（传图 %d）":      "Image upload failed (upload %d)",
 	// ../dy/im.go
-	"[评论] %s": "[Comment] %s",
+	"[语音]":       "[Voice message]",
+	"[语音] %d秒":   "[Voice message] %ds",
+	"[链接] %s":    "[Link] %s",
+	"[链接] 链接卡片":  "[Link]",
+	"[直播] %s":    "[Live] %s",
+	"[位置] %s":    "[Location] %s",
+	"[红包/转账] %s": "[Red packet/Transfer] %s",
+	"[评论] %s":    "[Comment] %s",
 	"[分享或卡片，请在抖音里查看]": "[Shared item or card, view it in Douyin]",
 	// ../dy/live_comment.go
 	"请输入 1 到 %d 个字":         "Enter 1 to %d characters",
@@ -420,8 +434,12 @@ var enTextDouyin = map[string]string{
 	"窗口还没打开": "The window isn't open yet",
 	"TikTok 页面载入超时，请检查网络代理设置": "TikTok page timed out. Check your network proxy settings",
 	// ../dy/client.go
-	"抖音要求先完成验证":        "Douyin requires verification first",
-	"抖音没给回复，可能要重新扫码登录": "Douyin didn't respond. You may need to scan to sign in again",
+	"抖音拦下了这次请求（blocked），可能是代理、VPN 或刷得太快触发了风控，请换个网络或过一会儿再试": "Douyin blocked this request, perhaps because of a proxy, a VPN or browsing too fast. Try another network, or again later",
+	"抖音要求先完成验证": "Douyin requires verification first",
+	"抖音暂时限制了 App 推荐，请稍后再试，或先看「推荐」": "Douyin is limiting App For You for now. Try again later, or watch For You",
+	"连不上抖音的 App 推荐，请检查网络后重试":       "Can't reach Douyin's App For You. Check your network and try again",
+	"抖音没有给出 App 推荐，请稍后再试，或先看「推荐」":  "Douyin gave no App For You videos. Try again later, or watch For You",
+	"抖音没给回复，可能要重新扫码登录":             "Douyin didn't respond. You may need to scan to sign in again",
 	// ../dy/comment_links.go
 	"无效的群聊邀请":   "Invalid group chat invite",
 	"抖音未返回群聊详情": "Douyin didn't return the group chat details",

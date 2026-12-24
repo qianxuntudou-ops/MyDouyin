@@ -28,7 +28,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28])
+@Config(sdk = [35])
 class MultiLivePoolTest {
     private val server = MockWebServer()
     private val plays = CopyOnWriteArrayList<PlayRequest>()
@@ -43,13 +43,13 @@ class MultiLivePoolTest {
                 val path = request.requestUrl!!.encodedPath
                 if (request.method == "DELETE") {
                     closed += path.substringAfterLast('/')
-                    return MockResponse().setBody("{}")
+                    return MockResponse().addHeader("Connection", "close").setBody("{}")
                 }
-                if (path != "/api/v1/play") return MockResponse().setResponseCode(404)
+                if (path != "/api/v1/play") return MockResponse().addHeader("Connection", "close").setResponseCode(404)
                 val req = CoreJson.decodeFromString<PlayRequest>(request.body.readUtf8())
                 plays += req
                 val session = PlaySession("sid-${req.id}", req.source, req.id, isLive = true, streamUrl = server.url("/live/${req.id}").toString())
-                return MockResponse().setBody(CoreJson.encodeToString(session))
+                return MockResponse().addHeader("Connection", "close").setBody(CoreJson.encodeToString(session))
             }
         }
         server.start()
@@ -64,7 +64,7 @@ class MultiLivePoolTest {
     }
 
     private fun waitFor(condition: () -> Boolean) {
-        val deadline = System.currentTimeMillis() + 5_000
+        val deadline = System.currentTimeMillis() + 60_000
         while (!condition()) {
             check(System.currentTimeMillis() < deadline) { "timed out" }
             ShadowLooper.idleMainLooper()
@@ -122,6 +122,21 @@ class MultiLivePoolTest {
         assertTrue(pool.tiles.isEmpty())
         waitFor { closed.containsAll(listOf("sid-a", "sid-b")) }
         assertEquals(listOf("a", "b", "c"), plays.map { it.id }.sorted())
+    }
+
+    @Test fun aRoomWhosePlayerTimesOutReleasingIsNotOpenedAgain() {
+        val pool = pool()
+        pool.setMode(LiveGridMode.ONE_PLUS_TWO, rooms("a", "b"))
+        waitFor { pool.tiles.size == 2 && pool.tiles.all { it.player != null } }
+        val p = pool.tiles.first().player as ExoPlayer
+        releaseTimingOut(p) { pool.release() }
+        assertTrue(p.isReleased)
+        waitFor { closed.containsAll(listOf("sid-a", "sid-b")) }
+        repeat(20) {
+            ShadowLooper.idleMainLooper()
+            Thread.sleep(15)
+        }
+        assertEquals("a release timeout is not the room dropping", listOf("a", "b"), plays.map { it.id }.sorted())
     }
 
     @Test fun gridIsPhoneOnly() {

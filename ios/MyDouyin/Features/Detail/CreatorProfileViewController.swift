@@ -1,11 +1,17 @@
 import UIKit
 
 @MainActor
-final class CreatorProfileViewController: UIViewController {
+final class CreatorProfileViewController: UIViewController, SystemNavigationBarHiding {
+
+    var prefersHiddenNavigationBar: Bool { isDouyinStyle }
 
     private let authorId: String
     private let initialName: String
     private let source: ModeID
+    /// A plugin's token for this creator, which its author page needs (`author:<id>:<token>`).
+    private let authorToken: String
+    /// The 抖音 video this page was opened from: the works open at it, marked. "" for none.
+    private let playingId: String
     private let store: AppStore
     private let router: AppRouting
 
@@ -14,9 +20,12 @@ final class CreatorProfileViewController: UIViewController {
     private var avatarURL: URL?
     /// The creator feed's first-page `hero`: name, stats, signature and follow state.
     private var hero: CreatorHero?
-    /// Modes with a creator feed (`author:<id>`) and a follow; the others show a name search.
+    /// Modes with a creator feed (`author:<id>`) and a follow, plus a plugin creator that came with
+    /// an author token; the others show a name search.
     private static let creatorFeedSources: Set<ModeID> = [.douyin, .bili, .youtube, .tiktok]
-    private var hasCreatorFeed: Bool { Self.creatorFeedSources.contains(source) && !store.usesMockData && !authorId.isEmpty }
+    private var hasCreatorFeed: Bool {
+        (Self.creatorFeedSources.contains(source) || !authorToken.isEmpty) && !store.usesMockData && !authorId.isEmpty
+    }
     private var isDouyinStyle: Bool { source == .douyin || source == .tiktok }
     /// Bilibili and YouTube creators post 16:9 videos; Douyin and TikTok post portrait ones.
     private var isLandscapeWorks: Bool {
@@ -25,8 +34,19 @@ final class CreatorProfileViewController: UIViewController {
     }
     private var nextCursor = ""
     private var hasMore = false
+    /// Reads the works newer than the first shown, when the page opened part way down.
+    private var prevCursor = ""
+    private var isLoadingNewer = false
+    /// A failed read of newer works waits for the next drag.
+    private var newerFailed = false
+    /// The next page failed: it is asked for again once the user drags, not by the cells the failure lays out.
+    private var moreFailed = false
+    /// Until the first drag the video stays centered, whatever loads around it.
+    private var staysAtPlaying = false
     private var isLoading = false
     private var loadError: String?
+    /// What failed asks for a login, not another try.
+    private var needsLogin = false
     private var liveRoomFromShelves: MediaCard?
 
     private var collectionView: UICollectionView!
@@ -39,8 +59,6 @@ final class CreatorProfileViewController: UIViewController {
     private let floatingTitleLabel = UILabel()
     private let floatingShareButton = UIButton(type: .system)
     private var navSolidProgress: CGFloat = 0
-    private var previousNavBarHidden = false
-    private var capturedNavBarHidden = false
     private weak var previousPopGestureDelegate: UIGestureRecognizerDelegate?
 
     private var accentColor: UIColor { Theme.accent(for: source) }
@@ -55,10 +73,15 @@ final class CreatorProfileViewController: UIViewController {
 
     // MARK: - Init
 
-    init(authorId: String, initialName: String, source: ModeID, store: AppStore, router: AppRouting) {
+    init(
+        authorId: String, initialName: String, source: ModeID, authorToken: String = "", playingId: String = "",
+        store: AppStore, router: AppRouting
+    ) {
         self.authorId = authorId
         self.initialName = initialName
         self.source = source
+        self.authorToken = authorToken
+        self.playingId = playingId
         self.store = store
         self.router = router
         self.profile = CreatorProfile(
@@ -96,24 +119,21 @@ final class CreatorProfileViewController: UIViewController {
         if isDouyinStyle {
             setupFloatingNavBar()
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(signInChanged), name: .myDouyinAuthDidChange, object: store)
         loadWorks(reset: true)
 
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: CreatorProfileViewController, _) in
-            self.collectionView.reloadData()
-            if self.isDouyinStyle {
-                self.applyFloatingNavAppearance(progress: self.navSolidProgress, force: true)
+        observeUserInterfaceStyleChange { vc in
+            vc.collectionView.reloadData()
+            if vc.isDouyinStyle {
+                vc.applyFloatingNavAppearance(progress: vc.navSolidProgress, force: true)
             }
         }
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if isDouyinStyle, let nav = navigationController {
-            if !capturedNavBarHidden {
-                previousNavBarHidden = nav.isNavigationBarHidden
-                capturedNavBarHidden = true
-            }
-            nav.setNavigationBarHidden(true, animated: animated)
+        if let nav = navigationController, nav.isNavigationBarHidden != prefersHiddenNavigationBar {
+            nav.setNavigationBarHidden(prefersHiddenNavigationBar, animated: animated)
         }
     }
 
@@ -136,8 +156,7 @@ final class CreatorProfileViewController: UIViewController {
         let shouldRestorePop = pop?.delegate === self
         let savedDelegate = previousPopGestureDelegate
         let leavingTop = nav.topViewController !== self
-        let restoreNavBar = isDouyinStyle && leavingTop
-        let prevHidden = previousNavBarHidden
+        let syncDestinationBar = isDouyinStyle && leavingTop
 
         let finishLeaving: () -> Void = { [weak self, weak nav, weak pop, weak savedDelegate] in
             guard let nav else { return }
@@ -146,29 +165,26 @@ final class CreatorProfileViewController: UIViewController {
                     pop?.delegate = savedDelegate
                     self?.previousPopGestureDelegate = nil
                 }
-                if restoreNavBar {
-                    nav.setNavigationBarHidden(prevHidden, animated: false)
-                    self?.capturedNavBarHidden = false
-                }
+                nav.syncNavigationBarHiddenForTopViewController(animated: false)
             }
         }
 
         if let coordinator = transitionCoordinator {
-            if restoreNavBar {
-                nav.setNavigationBarHidden(prevHidden, animated: animated)
+            if syncDestinationBar {
+                nav.syncNavigationBarHiddenForTopViewController(animated: animated)
             }
             coordinator.animate(alongsideTransition: nil) { [weak self, weak nav] context in
                 if context.isCancelled {
-                    if let self, self.isDouyinStyle {
-                        nav?.setNavigationBarHidden(true, animated: false)
+                    if let self, let nav, nav.isNavigationBarHidden != self.prefersHiddenNavigationBar {
+                        nav.setNavigationBarHidden(self.prefersHiddenNavigationBar, animated: false)
                     }
                 } else {
                     finishLeaving()
                 }
             }
         } else {
-            if restoreNavBar {
-                nav.setNavigationBarHidden(prevHidden, animated: animated)
+            if syncDestinationBar {
+                nav.syncNavigationBarHiddenForTopViewController(animated: animated)
             }
             finishLeaving()
         }
@@ -399,7 +415,7 @@ final class CreatorProfileViewController: UIViewController {
                 widthDimension: .fractionalWidth(1.0),
                 heightDimension: .estimated(estHeight)
             )
-            let group = NSCollectionLayoutGroup.horizontal(layoutSize: groupSize, repeatingSubitem: item, count: columns)
+            let group = NSCollectionLayoutGroup.horizontalCompat(layoutSize: groupSize, repeatingSubitem: item, count: columns)
             group.interItemSpacing = .fixed(spacing)
 
             let section = NSCollectionLayoutSection(group: group)
@@ -447,7 +463,7 @@ final class CreatorProfileViewController: UIViewController {
 
     /// Demo data: the mock profile. Douyin, Bilibili, YouTube, TikTok: a page of the creator's feed
     /// (GET /api/v1/modes/{mode}/feed?channel=author:<id>). Others: a search for the name.
-    private func loadWorks(reset: Bool) {
+    private func loadWorks(reset: Bool, fromNewest: Bool = false) {
         if store.usesMockData {
             guard reset else { return }
             profile = store.repository.creatorProfile(authorId: authorId, name: initialName, source: source)
@@ -459,19 +475,26 @@ final class CreatorProfileViewController: UIViewController {
         }
         guard !isLoading, reset || hasMore else { return }
         isLoading = true
+        moreFailed = false
         loadError = nil
+        needsLogin = false
         let cursor = reset ? "" : nextCursor
+        let filter = reset && !fromNewest && !playingId.isEmpty ? ["at": playingId] : [:]
         Task { [weak self] in
             guard let self else { return }
             do {
                 let media = try await self.store.media()
                 let works: [MediaCard]
                 if self.hasCreatorFeed {
-                    let page = try await media.feed(mode: self.source, channelId: "author:\(self.authorId)", cursor: cursor, filter: [:])
+                    let channel = CoreMediaRepository.authorChannel(authorId: self.authorId, token: self.authorToken)
+                    let page = try await media.feed(mode: self.source, channelId: channel, cursor: cursor, filter: filter)
                     works = page.snapshot.gridItems
                     self.nextCursor = page.nextCursor
                     self.hasMore = page.hasMore && !page.nextCursor.isEmpty
                     if reset {
+                        self.prevCursor = page.prevCursor
+                        self.loadError = page.itemsError?.message
+                        self.needsLogin = page.itemsError?.action == .login
                         self.liveRoomFromShelves = page.snapshot.shelves.first(where: { $0.id == "live" })?.items.first
                     }
                     if let hero = page.snapshot.hero {
@@ -489,18 +512,110 @@ final class CreatorProfileViewController: UIViewController {
                 if reset {
                     self.collectionView.collectionViewLayout.invalidateLayout()
                     self.collectionView.reloadData()
+                    self.staysAtPlaying = !fromNewest && works.contains { $0.id == self.playingId }
+                    self.centerPlaying()
+                    self.loadNewerWorks()
                 } else {
                     self.appendWorks(from: before)
                 }
             } catch {
                 self.loadError = error.localizedDescription
                 self.isLoading = false
+                self.moreFailed = !reset
+                if case .server(_, let detail)? = error as? CoreClientError { self.needsLogin = detail.action == .login }
                 self.collectionView.reloadData()
+                if !reset { ToastPresenter.show(error.localizedDescription, in: self) }
             }
         }
         if reset {
             collectionView.reloadData()
         }
+    }
+
+    @objc private func signInChanged() {
+        guard needsLogin, store.modeStatuses[source]?.signedIn == true else { return }
+        if profile.works.isEmpty { loadWorks(reset: true) } else { moreFailed = false }
+    }
+
+    private func centerPlaying() {
+        guard staysAtPlaying, let index = profile.works.firstIndex(where: { $0.id == playingId }) else { return }
+        // Twice: the profile above has an estimated height until it is laid out.
+        for _ in 0..<2 {
+            collectionView.layoutIfNeeded()
+            collectionView.scrollToItem(at: IndexPath(item: index, section: 1), at: .centeredVertically, animated: false)
+        }
+    }
+
+    /// One batch of the works newer than the first shown.
+    private func loadNewerWorks() {
+        guard !prevCursor.isEmpty, !isLoadingNewer, !newerFailed else { return }
+        isLoadingNewer = true
+        let cursor = prevCursor
+        let channel = CoreMediaRepository.authorChannel(authorId: authorId, token: authorToken)
+        Task { [weak self, store, source] in
+            let page = try? await store.media().feed(mode: source, channelId: channel, cursor: cursor, filter: [:])
+            guard let self else { return }
+            self.isLoadingNewer = false
+            guard self.prevCursor == cursor else { return } // 看最新 started the list over
+            guard let page else {
+                self.newerFailed = true
+                return
+            }
+            self.prevCursor = page.prevCursor
+            self.prependWorks(page.snapshot.gridItems)
+        }
+    }
+
+    /// Puts newer works above those shown, which stay where they are on screen. With the profile in
+    /// view they go under it instead.
+    private func prependWorks(_ newer: [MediaCard]) {
+        let known = Set(profile.works.map(\.id))
+        let added = newer.filter { !known.contains($0.id) }
+        let shown = collectionView.indexPathsForVisibleItems
+        let anchor = shown.contains { $0.section == 0 } ? nil : shown.min()
+        let onScreenY = (anchor.flatMap { collectionView.layoutAttributesForItem(at: $0)?.frame.minY } ?? 0) - collectionView.contentOffset.y
+        profile.works.insert(contentsOf: added, at: 0)
+        UIView.performWithoutAnimation {
+            if !added.isEmpty {
+                collectionView.performBatchUpdates { collectionView.insertItems(at: added.indices.map { IndexPath(item: $0, section: 1) }) }
+            }
+            configureVisibleWorksHeader()
+            if staysAtPlaying {
+                centerPlaying()
+            } else if let anchor {
+                collectionView.layoutIfNeeded()
+                let moved = IndexPath(item: anchor.item + added.count, section: 1)
+                if let y = collectionView.layoutAttributesForItem(at: moved)?.frame.minY {
+                    collectionView.contentOffset.y = y - onScreenY
+                }
+            }
+        }
+    }
+
+    private func configureVisibleWorksHeader() {
+        collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader)
+            .compactMap { $0 as? DouyinWorksTabHeaderView }.first.map(configure)
+    }
+
+    /// While newer works wait above, the row leads to the newest at once. Works that did not come can be asked for again.
+    private func configure(_ header: DouyinWorksTabHeaderView) {
+        var action: (title: String, run: () -> Void)?
+        if !prevCursor.isEmpty {
+            action = ("看最新", { [weak self] in
+                guard let self, !self.isLoading else { return }
+                self.collectionView.setContentOffset(.zero, animated: false)
+                self.staysAtPlaying = false
+                self.loadWorks(reset: true, fromNewest: true)
+            })
+        } else if loadError != nil, profile.works.isEmpty {
+            action = needsLogin ? ("去登录", { [weak self] in
+                guard let self else { return }
+                self.router.openAccounts(highlighting: self.source, from: self)
+            }) : ("重新加载", { [weak self] in self?.loadWorks(reset: true) })
+        }
+        header.configure(
+            countText: douyinWorksCountText, statusText: prevCursor.isEmpty ? douyinWorksStatusText : nil, action: action
+        )
     }
 
     /// Inserts the page's new cells under the ones on screen, so the scroll position stays.
@@ -510,10 +625,7 @@ final class CreatorProfileViewController: UIViewController {
             collectionView.performBatchUpdates { self.collectionView.insertItems(at: added) }
         }
         if isDouyinStyle {
-            if let header = collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader)
-                .compactMap({ $0 as? DouyinWorksTabHeaderView }).first {
-                header.configure(countText: douyinWorksCountText, statusText: douyinWorksStatusText)
-            }
+            configureVisibleWorksHeader()
             if let cell = collectionView.cellForItem(at: IndexPath(item: 0, section: 0)) as? DouyinCreatorHeaderCell {
                 configureDouyinHeader(cell)
             }
@@ -666,7 +778,8 @@ extension CreatorProfileViewController: UICollectionViewDataSource, UICollection
                 withReuseIdentifier: DouyinCreatorWorkCell.reuseId,
                 for: indexPath
             ) as! DouyinCreatorWorkCell
-            cell.configure(card: profile.works[indexPath.item])
+            let card = profile.works[indexPath.item]
+            cell.configure(card: card, playing: card.id == playingId)
             return cell
         }
 
@@ -689,7 +802,7 @@ extension CreatorProfileViewController: UICollectionViewDataSource, UICollection
                 withReuseIdentifier: DouyinWorksTabHeaderView.reuseId,
                 for: indexPath
             ) as! DouyinWorksTabHeaderView
-            header.configure(countText: douyinWorksCountText, statusText: douyinWorksStatusText)
+            configure(header)
             return header
         }
         let header = collectionView.dequeueReusableSupplementaryView(
@@ -702,7 +815,7 @@ extension CreatorProfileViewController: UICollectionViewDataSource, UICollection
     }
 
     func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath) {
-        if indexPath.section == 1, hasMore, !isLoading, !store.usesMockData, indexPath.item >= profile.works.count - 6 {
+        if indexPath.section == 1, hasMore, !isLoading, !moreFailed, !store.usesMockData, indexPath.item >= profile.works.count - 6 {
             loadWorks(reset: false)
         }
     }
@@ -713,8 +826,19 @@ extension CreatorProfileViewController: UICollectionViewDataSource, UICollection
         router.openCard(card, playlist: profile.works, from: self)
     }
 
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        staysAtPlaying = false
+        newerFailed = false
+        moreFailed = false
+    }
+
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard isDouyinStyle else { return }
+        // The user's own scrolling only: a batch put in under the profile must not call for the next.
+        if !prevCursor.isEmpty, scrollView.isTracking || scrollView.isDecelerating,
+           collectionView.indexPathsForVisibleItems.contains(where: { $0.section == 0 || $0.item < 6 }) {
+            loadNewerWorks()
+        }
         let progress = (scrollView.contentOffset.y - 96) / 68
         applyFloatingNavAppearance(progress: progress)
     }
@@ -1255,6 +1379,10 @@ private final class DouyinWorksTabHeaderView: UICollectionReusableView {
     private let titleLabel = UILabel()
     private let countLabel = UILabel()
     private let statusLabel = UILabel()
+    private let actionButton = UIButton(type: .system)
+    private var onAction: (() -> Void)?
+    private lazy var statusAtEdge = statusLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16)
+    private lazy var statusBesideAction = statusLabel.trailingAnchor.constraint(equalTo: actionButton.leadingAnchor, constant: -10)
     private let underlineView = UIView()
     private let hairline = UIView()
 
@@ -1273,6 +1401,9 @@ private final class DouyinWorksTabHeaderView: UICollectionReusableView {
 
         statusLabel.font = Theme.Font.meta()
         statusLabel.textColor = Theme.textTertiary
+        statusLabel.numberOfLines = 2
+        statusLabel.textAlignment = .right
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
 
         underlineView.backgroundColor = Theme.textPrimary
@@ -1288,15 +1419,27 @@ private final class DouyinWorksTabHeaderView: UICollectionReusableView {
         addSubview(underlineView)
         addSubview(hairline)
 
+        actionButton.titleLabel?.font = .systemFont(ofSize: 13.5, weight: .medium)
+        actionButton.setTitleColor(Theme.accent(for: .douyin), for: .normal)
+        actionButton.addAction(UIAction { [weak self] _ in self?.onAction?() }, for: .touchUpInside)
+        actionButton.isHidden = true
+        actionButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        actionButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(actionButton)
+
         let px = 1.0 / max(traitCollection.displayScale, 2.0)
         NSLayoutConstraint.activate([
+            actionButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            actionButton.topAnchor.constraint(equalTo: topAnchor),
+            actionButton.bottomAnchor.constraint(equalTo: bottomAnchor),
+
             titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             countLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 5),
             countLabel.firstBaselineAnchor.constraint(equalTo: titleLabel.firstBaselineAnchor),
 
-            statusLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: countLabel.trailingAnchor, constant: 10),
             statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
 
             underlineView.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
@@ -1315,11 +1458,17 @@ private final class DouyinWorksTabHeaderView: UICollectionReusableView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(countText: String, statusText: String?) {
+    func configure(countText: String, statusText: String?, action: (title: String, run: () -> Void)?) {
         countLabel.text = countText
         countLabel.isHidden = countText.isEmpty
         statusLabel.text = statusText
         statusLabel.isHidden = statusText == nil
+        onAction = action?.run
+        actionButton.setTitle(action?.title, for: .normal)
+        actionButton.isHidden = action == nil
+        statusAtEdge.isActive = false
+        statusBesideAction.isActive = false
+        (action == nil ? statusAtEdge : statusBesideAction).isActive = true
     }
 }
 
@@ -1333,6 +1482,8 @@ private final class DouyinCreatorWorkCell: UICollectionViewCell {
     private let bottomScrim = CAGradientLayer()
     private let pinnedBadge = UILabel()
     private let liveBadge = UILabel()
+    /// On the video the page was opened from.
+    private let playingBadge = PillBadgeView()
     private let heartIcon = UIImageView()
     private let likeLabel = UILabel()
 
@@ -1376,6 +1527,11 @@ private final class DouyinCreatorWorkCell: UICollectionViewCell {
         liveBadge.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(liveBadge)
 
+        playingBadge.configure(text: "正在看", fill: Theme.accent(for: .douyin), ink: .white)
+        playingBadge.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(playingBadge)
+        contentView.layer.borderColor = UIColor(hex: 0xFE2C55).cgColor
+
         heartIcon.image = UIImage(
             systemName: "heart",
             withConfiguration: UIImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
@@ -1408,6 +1564,9 @@ private final class DouyinCreatorWorkCell: UICollectionViewCell {
             pinnedBadge.widthAnchor.constraint(equalToConstant: 32),
             pinnedBadge.heightAnchor.constraint(equalToConstant: 18),
 
+            playingBadge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
+            playingBadge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
+
             liveBadge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
             liveBadge.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 6),
             liveBadge.widthAnchor.constraint(equalToConstant: 32),
@@ -1429,7 +1588,9 @@ private final class DouyinCreatorWorkCell: UICollectionViewCell {
         bottomScrim.frame = CGRect(x: 0, y: h * 0.62, width: contentView.bounds.width, height: h * 0.38)
     }
 
-    func configure(card: MediaCard) {
+    func configure(card: MediaCard, playing: Bool) {
+        playingBadge.isHidden = !playing
+        contentView.layer.borderWidth = playing ? 3 : 0
         artworkView.configure(
             mood: card.artworkMood,
             monogram: card.artworkMonogram,
@@ -1715,7 +1876,7 @@ private final class CreatorHeaderCell: UICollectionViewCell {
 
         avatarView.configure(name: profile.name, mood: profile.artworkMood, fontSize: 28, avatarURL: avatarURL)
         nameLabel.text = profile.name
-        modeIconView.image = UIImage(named: profile.source.iconAssetName)
+        ModeIcon.apply(profile.source, to: modeIconView)
         modeLabel.text = profile.source.shortLabel
         let meta = [profile.handle.isEmpty ? "" : "@\(profile.handle)", profile.location].filter { !$0.isEmpty }
         metaLabel.text = meta.isEmpty ? profile.source.label : meta.joined(separator: " · ")
@@ -1846,7 +2007,7 @@ private final class CreatorWorkCell: UICollectionViewCell {
             bottomRightText: card.durationSec > 0 ? card.formattedDuration : nil,
             progress: card.progressFraction,
             progressAccent: Theme.accent(for: card.source),
-            bookStyle: card.source == .fanqie,
+            bookStyle: card.source.isReaderMode,
             coverURL: card.coverURL
         )
 

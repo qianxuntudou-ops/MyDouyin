@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -17,13 +18,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"douyin/internal/netproxy"
 )
 
 const (
-	// DefaultMarketURL is the official MyDouyin Plugin Market index on R2 CDN.
-	DefaultMarketURL = "https://dl.imclawd.tech/mydouyin/plugins/index.json"
-	// GitHubMarketURL is the official GitHub plugin repository index fallback.
-	GitHubMarketURL = "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/index.json"
+	// DefaultMarketURL is the official MyDouyin Plugin Market index.
+	DefaultMarketURL = "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/index.json"
 
 	maxMarketIndexBytes = 2 << 20 // 2 MiB
 	marketFetchTimeout  = 15 * time.Second
@@ -120,6 +121,66 @@ func SeedMarketItems() []MarketItem {
 			}
 		}
 	}
+	var zhPNG []byte
+	var zhCaps []string
+	zhVer := "0.1.0"
+	if sub, err := fs.Sub(builtinFS, "builtin/zhihu"); err == nil {
+		if m, merr := readManifestFromFS(sub, true, ""); merr == nil {
+			zhPNG = m.PNGBytes
+			zhCaps = slices.Clone(m.Capabilities)
+			if strings.TrimSpace(m.Version) != "" {
+				zhVer = strings.TrimSpace(m.Version)
+			}
+		}
+	}
+	var twPNG []byte
+	var twCaps []string
+	twVer := "0.1.0"
+	if sub, err := fs.Sub(builtinFS, "builtin/twitter"); err == nil {
+		if m, merr := readManifestFromFS(sub, true, ""); merr == nil {
+			twPNG = m.PNGBytes
+			twCaps = slices.Clone(m.Capabilities)
+			if strings.TrimSpace(m.Version) != "" {
+				twVer = strings.TrimSpace(m.Version)
+			}
+		}
+	}
+	var insPNG []byte
+	var insCaps []string
+	insVer := "0.1.4"
+	if sub, err := fs.Sub(builtinFS, "builtin/ins"); err == nil {
+		if m, merr := readManifestFromFS(sub, true, ""); merr == nil {
+			insPNG = m.PNGBytes
+			insCaps = slices.Clone(m.Capabilities)
+			if strings.TrimSpace(m.Version) != "" {
+				insVer = strings.TrimSpace(m.Version)
+			}
+		}
+	}
+	var comicPNG []byte
+	var comicCaps []string
+	comicVer := "0.1.0"
+	if sub, err := fs.Sub(builtinFS, "builtin/comic"); err == nil {
+		if m, merr := readManifestFromFS(sub, true, ""); merr == nil {
+			comicPNG = m.PNGBytes
+			comicCaps = slices.Clone(m.Capabilities)
+			if strings.TrimSpace(m.Version) != "" {
+				comicVer = strings.TrimSpace(m.Version)
+			}
+		}
+	}
+	var embyPNG []byte
+	var embyCaps []string
+	embyVer := "0.1.0"
+	if sub, err := fs.Sub(builtinFS, "builtin/emby"); err == nil {
+		if m, merr := readManifestFromFS(sub, true, ""); merr == nil {
+			embyPNG = m.PNGBytes
+			embyCaps = slices.Clone(m.Capabilities)
+			if strings.TrimSpace(m.Version) != "" {
+				embyVer = strings.TrimSpace(m.Version)
+			}
+		}
+	}
 	return []MarketItem{
 		{
 			ID:            "dongpian",
@@ -135,7 +196,7 @@ func SeedMarketItems() []MarketItem {
 			Capabilities:  dpCaps,
 			Tags:          []string{"官方精选", "AI 找片", "竖屏短剧", "追剧周表", "弹幕"},
 			TagsEn:        []string{"Official", "AI Finder", "Short Dramas", "Schedule", "Danmaku"},
-			DownloadURL:   "https://dl.imclawd.tech/mydouyin/plugins/dongpian.mdp",
+			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/dongpian-" + dpVer + ".mdp",
 			Official:      true,
 			IconPNG:       dpPNG,
 		},
@@ -200,22 +261,113 @@ func SeedMarketItems() []MarketItem {
 			LabelEn:       "WeRead",
 			Version:       wxrVer,
 			Author:        "MyDouyin Official",
-			Description:   "微信读书：书架同步、书籍搜索与详情目录、EPUB/TXT 章节正文解密阅读与阅读进度回传，Cookie 导入登录",
-			DescriptionEn: "WeChat Read: shelf sync, book search, table of contents, encrypted EPUB/TXT chapter decryption, reading progress upload, cookie sign-in",
+			Description:   "微信读书：微信扫码登录，书架与阅读进度和网页/App 同步，榜单分类与搜索，EPUB/TXT 正文与插图，付费章试读，书评",
+			DescriptionEn: "WeChat Read: WeChat QR sign-in, shelf and reading progress synced with the web and app, rankings, categories and search, EPUB/TXT chapters with pictures, paid-chapter previews, book reviews",
 			Group:         GroupReadListen,
 			AccentColor:   "#1B6FF2",
 			Capabilities:  wxrCaps,
-			Tags:          []string{"官方精选", "微信读书", "电子书", "书架同步", "章节阅读"},
-			TagsEn:        []string{"Official", "WeRead", "Ebooks", "Shelf Sync", "Chapter Reader"},
+			Tags:          []string{"官方精选", "微信读书", "电子书", "进度同步", "扫码登录", "书评"},
+			TagsEn:        []string{"Official", "WeRead", "Ebooks", "Progress Sync", "QR Login", "Reviews"},
 			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/weread-" + wxrVer + ".mdp",
 			Official:      true,
 			IconPNG:       wxrPNG,
+		},
+		{
+			ID:            "zhihu",
+			Name:          "MyZhihu",
+			Label:         "知乎",
+			LabelEn:       "Zhihu",
+			Version:       zhVer,
+			Author:        "MyDouyin Official",
+			Description:   "知乎问答、热榜、专栏长文、想法图集与知乎视频：免登录看全站热榜，支持多回答目录阅读、高清插图、视频播放、评论互动与扫码/Cookie 登录",
+			DescriptionEn: "Zhihu Q&A, Hot List, Zhuanlan articles, Pin photo galleries, and ZVideos: guest hot list, multi-answer chapter reader with HD images, MP4 playback, comments, interactions, and QR/Cookie sign-in",
+			Group:         GroupReadListen,
+			AccentColor:   "#1772F6",
+			Capabilities:  zhCaps,
+			Tags:          []string{"官方精选", "知乎", "热榜", "问答专栏", "知乎视频", "扫码登录"},
+			TagsEn:        []string{"Official", "Zhihu", "Hot List", "Q&A & Columns", "ZVideo", "QR Login"},
+			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/zhihu-" + zhVer + ".mdp",
+			Official:      true,
+			IconPNG:       zhPNG,
+		},
+		{
+			ID:            "twitter",
+			Name:          "MyTwitter",
+			Label:         "推特",
+			LabelEn:       "X (Twitter)",
+			Version:       twVer,
+			Author:        "MyDouyin Official",
+			Description:   "X (Twitter) 推文与视频时间线：免登录浏览热门趋势与话题，支持内置网页登录与 Cookie 导入，含为你推荐/正在关注/书签/个人资料、蓝V认证、Grok 自动翻译、转推与引用、文章卡片及评论互动",
+			DescriptionEn: "X (Twitter) posts and video timeline: guest trending and topics, built-in WebView and Cookie sign-in, For You, Following, Bookmarks, Profile, verified badges, Grok auto-translation, retweets, articles, and replies",
+			Group:         GroupVideoCommunity,
+			AccentColor:   "#1D9BF0",
+			Capabilities:  twCaps,
+			Tags:          []string{"官方精选", "推特", "X", "时间线", "视频推文", "自动翻译"},
+			TagsEn:        []string{"Official", "Twitter", "X", "Timeline", "Video Posts", "Auto-Translate"},
+			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/twitter-" + twVer + ".mdp",
+			Official:      true,
+			IconPNG:       twPNG,
+		},
+		{
+			ID:            "ins",
+			Name:          "MyIns",
+			Label:         "Instagram",
+			LabelEn:       "Instagram",
+			Version:       insVer,
+			Author:        "MyDouyin Official",
+			Description:   "Instagram 图文、多图轮播与 Reels 短视频：推荐与分类瀑布流、博主主页、关键词与话题搜索、无损原图浏览、多码率视频播放、评论互动与网页/Cookie 登录",
+			DescriptionEn: "Instagram photos, carousels, and Reels: masonry waterfall feeds, discovery channels, creator profiles, search, full-resolution gallery viewer, multi-bitrate video playback, comments, interactions, and Web/Cookie sign-in",
+			Group:         GroupVideoCommunity,
+			AccentColor:   "#E1306C",
+			Capabilities:  insCaps,
+			Tags:          []string{"官方精选", "Instagram", "图文轮播", "Reels", "博主主页", "瀑布流"},
+			TagsEn:        []string{"Official", "Instagram", "Carousels", "Reels", "Profiles", "Waterfall"},
+			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/ins-" + insVer + ".mdp",
+			Official:      true,
+			IconPNG:       insPNG,
+		},
+		{
+			ID:            "comic",
+			Name:          "MyComic",
+			Label:         "漫画",
+			LabelEn:       "Comics",
+			Version:       comicVer,
+			Author:        "MyDouyin Official",
+			Description:   "聚合漫画阅读器：支持订阅 Venera 漫源仓库与第三方 .js 漫画源，跨源搜索、统一追更书架、条漫瀑布流与日漫页漫阅读，支持图片反混淆解密",
+			DescriptionEn: "Multi-source comic reader supporting Venera JS comic source repos, cross-source search, unified bookshelf, vertical webtoon and RTL/LTR paged reading, and image descrambling",
+			Group:         GroupReadListen,
+			AccentColor:   "#F97316",
+			Capabilities:  comicCaps,
+			Tags:          []string{"官方精选", "漫画", "Venera 漫源", "条漫", "页漫", "追更书架"},
+			TagsEn:        []string{"Official", "Comics", "Venera Sources", "Webtoon", "Manga", "Bookshelf"},
+			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/comic-" + comicVer + ".mdp",
+			Official:      true,
+			IconPNG:       comicPNG,
+		},
+		{
+			ID:            "emby",
+			Name:          "MyEmby",
+			Label:         "Emby",
+			LabelEn:       "Emby",
+			Version:       embyVer,
+			Author:        "MyDouyin Official",
+			Description:   "纯原生 Emby 媒体库客户端：支持账号密码与 API 密钥直连、继续观看/接下来播放与动态媒体库频道、多版本 4K 原片直连与转码回退、外挂多语言特效字幕、多音轨切换、弹弹play 弹幕匹配、TMDB 元数据补全与播放进度双向同步",
+			DescriptionEn: "Native Emby client with password & API key auth, Continue Watching, Next Up, dynamic library channels, multi-version 4K DirectPlay & HLS transcode fallback, external multi-format subtitles, multi-audio tracks, Dandanplay danmaku, TMDB enrichment, and playback progress sync",
+			Group:         GroupVODDrama,
+			AccentColor:   "#52B54B",
+			Capabilities:  embyCaps,
+			Tags:          []string{"官方精选", "Emby", "NAS 媒体库", "原片直连", "弹幕", "进度同步"},
+			TagsEn:        []string{"Official", "Emby", "NAS Media", "DirectPlay", "Danmaku", "Progress Sync"},
+			DownloadURL:   "https://raw.githubusercontent.com/margbug01/mydouyin-plugins/main/dist/emby-" + embyVer + ".mdp",
+			Official:      true,
+			IconPNG:       embyPNG,
 		},
 	}
 }
 
 // NewMarketHTTPClient builds an HTTP client for market index and bundle pulls,
-// honoring optional proxyURL for non-loopback targets.
+// honoring optional proxyURL for non-loopback targets. The official plugins
+// come through the release mirrors.
 func NewMarketHTTPClient(proxyURL string) *http.Client {
 	trimmed := strings.TrimSpace(proxyURL)
 	var parsed *url.URL
@@ -226,6 +378,12 @@ func NewMarketHTTPClient(proxyURL string) *http.Client {
 		parsed, _ = url.Parse(trimmed)
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.DialContext = (&net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	tr.TLSHandshakeTimeout = 5 * time.Second
+	tr.ResponseHeaderTimeout = 6 * time.Second
 	tr.Proxy = func(req *http.Request) (*url.URL, error) {
 		if req == nil || req.URL == nil || isLoopbackHost(req.URL.Hostname()) {
 			return nil, nil
@@ -236,7 +394,7 @@ func NewMarketHTTPClient(proxyURL string) *http.Client {
 		return http.ProxyFromEnvironment(req)
 	}
 	return &http.Client{
-		Transport: tr,
+		Transport: netproxy.WithReleaseMirror(tr),
 		Timeout:   marketFetchTimeout,
 	}
 }
@@ -268,6 +426,10 @@ func FetchMarket(ctx context.Context, client *http.Client, extraSources []string
 			}
 			if idx, exists := byID[it.ID]; exists {
 				prev := items[idx]
+				if prev.Official && strings.TrimSpace(prev.Version) != "" && strings.TrimSpace(it.Version) != "" &&
+					CompareVersions(prev.Version, it.Version) > 0 {
+					continue
+				}
 				if len(it.IconPNG) == 0 {
 					it.IconPNG = prev.IconPNG
 				}
@@ -291,15 +453,13 @@ func FetchMarket(ctx context.Context, client *http.Client, extraSources []string
 	if !testing.Testing() {
 		if idx, err := FetchMarketIndex(ctx, hc, DefaultMarketURL); err == nil {
 			merge(idx.Plugins)
-		} else if idx, gerr := FetchMarketIndex(ctx, hc, GitHubMarketURL); gerr == nil {
-			merge(idx.Plugins)
 		}
 	}
 
 	var firstExtraErr error
 	for _, src := range extraSources {
 		src = strings.TrimSpace(src)
-		if src == "" || src == DefaultMarketURL || src == GitHubMarketURL {
+		if src == "" || src == DefaultMarketURL {
 			continue
 		}
 		idx, err := FetchMarketIndex(ctx, hc, src)
@@ -334,6 +494,15 @@ func FetchMarketIndex(ctx context.Context, client *http.Client, indexURL string)
 // specified), falling back to the embedded official bundle if an official item's
 // remote CDN package is temporarily offline or not yet uploaded.
 func PullMarketItem(ctx context.Context, client *http.Client, item MarketItem) (Bundle, error) {
+	if item.Official {
+		if seedM, _, ok := embeddedSeedPlugin(item.ID, ""); ok &&
+			strings.TrimSpace(seedM.Version) != "" && strings.TrimSpace(item.Version) != "" &&
+			CompareVersions(seedM.Version, item.Version) > 0 {
+			if seed, ok := BuiltinBundle(item.ID); ok {
+				return seed, nil
+			}
+		}
+	}
 	hc := marketHTTPClient(client)
 	dl := strings.TrimSpace(item.DownloadURL)
 	if dl != "" {
@@ -359,13 +528,12 @@ func pullBundleWithSHA(ctx context.Context, client *http.Client, rawURL, wantSHA
 	if wantSHA256 == "" {
 		return PullBundleFromURL(ctx, client, rawURL)
 	}
-	raw, _, err := fetchURLBytes(ctx, client, rawURL, maxBundleArchiveBytes)
+	raw, _, err := fetchURLBytes(netproxy.ExpectSHA256(ctx, wantSHA256), client, rawURL, maxBundleArchiveBytes)
 	if err != nil {
 		return Bundle{}, err
 	}
 	sum := sha256.Sum256(raw)
-	got := hex.EncodeToString(sum[:])
-	if got != wantSHA256 {
+	if got := hex.EncodeToString(sum[:]); got != wantSHA256 {
 		return Bundle{}, fmt.Errorf("plugin: sha256 mismatch for %s (got %s, want %s)", rawURL, got, wantSHA256)
 	}
 	return BundleFromZipBytes(raw)

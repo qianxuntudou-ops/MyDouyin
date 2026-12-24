@@ -218,6 +218,69 @@ func TestPreferredQualityPlaysDouyinVideosOnly(t *testing.T) {
 	}
 }
 
+// 最高画质 plays a video's finest definition and a room's finest stream, and
+// Settings.DouyinLiveQuality picks a room's stream unless the player names
+// one, the finest at or below it where the room lacks it (#835).
+func TestDouyinBestQualityAndLiveQualityPreference(t *testing.T) {
+	v := dy.Video{PlayURL: "smart", Qualities: []dy.Quality{{Name: "8K", URL: "8k"}, {Name: "2K", URL: "2k"}, {Name: "720P", URL: "720"}}}
+	if q, ok := vodQuality(v, bestQuality); !ok || q.URL != "8k" {
+		t.Fatalf("最高画质 = %+v, %v", q, ok)
+	}
+	if _, ok := vodQuality(dy.Video{PlayURL: "smart"}, bestQuality); ok {
+		t.Fatal("a video without definitions plays Douyin's pick")
+	}
+
+	path := filepath.Join(t.TempDir(), "settings.json")
+	settings := openSettings(path)
+	for _, bad := range []string{`{"douyinLiveQuality":"1080P"}`, `{"douyinLiveQuality":"智能"}`} {
+		if _, _, err := settings.Patch([]byte(bad)); err == nil {
+			t.Fatalf("%s was accepted", bad)
+		}
+	}
+	if _, _, err := settings.Patch([]byte(`{"preferredQuality":"最高画质","douyinLiveQuality":"蓝光"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := openSettings(path).Get(); got.PreferredQuality != bestQuality || got.DouyinLiveQuality != "蓝光" {
+		t.Fatalf("saved preferences read back as %q / %q", got.PreferredQuality, got.DouyinLiveQuality)
+	}
+
+	hls := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n")
+	}))
+	t.Cleanup(hls.Close)
+	m := &dyMode{e: &env{profileDir: t.TempDir(), settings: settings}, videos: newVideoCache()}
+	m.videos.put("live:1", dy.Video{ID: "live:1", Live: &dy.Live{RoomID: "1", Streams: []dy.LiveStream{
+		{Name: "原画", URL: hls.URL + "/origin.m3u8"}, {Name: "超清", URL: hls.URL + "/uhd.m3u8"}, {Name: "高清", URL: hls.URL + "/hd.m3u8"},
+	}}})
+	active := func(quality string) string {
+		t.Helper()
+		scope := newScope(m.e)
+		t.Cleanup(scope.release)
+		s, err := m.Play(t.Context(), scope, PlayRequest{Source: ModeDouyin, ID: "live:1", Quality: quality})
+		if err != nil {
+			t.Fatalf("play %q: %v", quality, err)
+		}
+		for _, q := range s.Qualities {
+			if q.Active {
+				return q.ID
+			}
+		}
+		return ""
+	}
+	if got := active(""); got != "超清" {
+		t.Fatalf("蓝光 preferred in a room without it played %q, want 超清", got)
+	}
+	if got := active("高清"); got != "高清" {
+		t.Fatalf("a stream picked in the player played %q", got)
+	}
+	if _, _, err := settings.Patch([]byte(`{"douyinLiveQuality":"最高画质"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := active(""); got != "原画" {
+		t.Fatalf("最高画质 played %q", got)
+	}
+}
+
 func TestShortCommentImages(t *testing.T) {
 	e := &env{apiBase: "http://127.0.0.1:43210"}
 	pics := []dy.CommentPic{
@@ -236,6 +299,7 @@ type fakeDYAPI struct {
 	chats           []dy.Chat
 	chatsCalls      int
 	recommend       []dy.Video
+	appPages        [][]dy.Video
 	picksPages      map[int][][]dy.Video
 	picksErr        error
 	picksCalls      []int
@@ -272,6 +336,20 @@ type fakeDYAPI struct {
 	postErr         error
 
 	published []dy.PublishCommentReq
+
+	shareFriends    []dy.Sharee
+	shareFriendsErr error
+	shareToErr      error
+	shareToCalls    []struct {
+		v   dy.Video
+		to  dy.Sharee
+		dry bool
+	}
+	sendDMErr   error
+	sendDMCalls []struct {
+		chat dy.Chat
+		text string
+	}
 
 	profileCalls  int
 	liveRoomCalls int
@@ -312,6 +390,8 @@ func sliceUserPager(pages [][]dy.User, err error) dy.Pager[dy.User] {
 }
 
 func (f *fakeDYAPI) Feed() ([]dy.Video, error) { return f.recommend, nil }
+
+func (f *fakeDYAPI) AppRecommend() dy.Pager[dy.Video] { return slicePager(f.appPages, nil) }
 
 func (f *fakeDYAPI) Picks(tab int) dy.Pager[dy.Video] {
 	f.picksCalls = append(f.picksCalls, tab)
@@ -400,6 +480,12 @@ func (f *fakeDYAPI) Posts(secUID string) dy.Pager[dy.Video] {
 	return slicePager(f.postPages[secUID], f.postErr)
 }
 
+func (f *fakeDYAPI) PostsFrom(secUID string, _ int64) dy.Pager[dy.Video] { return f.Posts(secUID) }
+
+func (f *fakeDYAPI) PostsNewer(string, int64, int64, int64) func() ([]dy.Video, bool, error) {
+	return func() ([]dy.Video, bool, error) { return nil, false, nil }
+}
+
 func (f *fakeDYAPI) SetFollowed(uid, secUID string, on bool) (int, error) {
 	if uid == "" {
 		return 0, errors.New("missing uid")
@@ -417,6 +503,33 @@ func (f *fakeDYAPI) SetFollowed(uid, secUID string, on bool) (int, error) {
 func (f *fakeDYAPI) Chats() ([]dy.Chat, error) {
 	f.chatsCalls++
 	return f.chats, nil
+}
+
+func (f *fakeDYAPI) ShareFriends() ([]dy.Sharee, error) {
+	if f.shareFriendsErr != nil {
+		return nil, f.shareFriendsErr
+	}
+	return f.shareFriends, nil
+}
+
+func (f *fakeDYAPI) ShareTo(v dy.Video, to dy.Sharee, dry bool) error {
+	f.shareToCalls = append(f.shareToCalls, struct {
+		v   dy.Video
+		to  dy.Sharee
+		dry bool
+	}{v: v, to: to, dry: dry})
+	return f.shareToErr
+}
+
+func (f *fakeDYAPI) SendDirectMessage(ch dy.Chat, text string) (dy.Message, error) {
+	f.sendDMCalls = append(f.sendDMCalls, struct {
+		chat dy.Chat
+		text string
+	}{chat: ch, text: text})
+	if f.sendDMErr != nil {
+		return dy.Message{}, f.sendDMErr
+	}
+	return dy.Message{Mine: true, Text: text}, nil
 }
 
 func (f *fakeDYAPI) PublishComment(req dy.PublishCommentReq) (dy.Comment, error) {
@@ -442,7 +555,7 @@ func newTestDYMode(t *testing.T, api dyAPI, signedIn bool) *dyMode {
 	return &dyMode{
 		e:        &env{profileDir: dir, apiBase: "http://127.0.0.1:43210", token: "tok", settings: settings},
 		mixPages: newCursorPages[dy.CollectedMix](),
-		mixes:    newAdaptCache[Detail](8),
+		mixes:    newAdaptCache[dyMix](8),
 		testAPI:  api,
 		pages:    newCursorPages[dy.Video](),
 		notes:    newCursorPages[dy.Comment](),
@@ -822,6 +935,7 @@ func (f *tracingDYAPI) SearchLive(q string) dy.Pager[dy.Video] {
 }
 
 func (f *tracingDYAPI) Feed() ([]dy.Video, error)                 { return nil, nil }
+func (f *tracingDYAPI) AppRecommend() dy.Pager[dy.Video]          { return slicePager(nil, nil) }
 func (f *tracingDYAPI) Picks(int) dy.Pager[dy.Video]              { return slicePager(nil, nil) }
 func (f *tracingDYAPI) FollowFeed() dy.Pager[dy.Video]            { return slicePager(nil, nil) }
 func (f *tracingDYAPI) FollowLive() ([]dy.Video, error)           { return nil, nil }
@@ -837,8 +951,12 @@ func (f *tracingDYAPI) MyPosts(string) dy.Pager[dy.Video]         { return slice
 func (f *tracingDYAPI) LiveRoom(context.Context, string) (dy.Video, error) {
 	return dy.Video{}, errors.New("unused")
 }
-func (f *tracingDYAPI) Profile(string) (dy.User, error) { return dy.User{}, errors.New("unused") }
-func (f *tracingDYAPI) Posts(string) dy.Pager[dy.Video] { return slicePager(nil, nil) }
+func (f *tracingDYAPI) Profile(string) (dy.User, error)                     { return dy.User{}, errors.New("unused") }
+func (f *tracingDYAPI) Posts(string) dy.Pager[dy.Video]                     { return slicePager(nil, nil) }
+func (f *tracingDYAPI) PostsFrom(secUID string, _ int64) dy.Pager[dy.Video] { return f.Posts(secUID) }
+func (f *tracingDYAPI) PostsNewer(string, int64, int64, int64) func() ([]dy.Video, bool, error) {
+	return nil
+}
 func (f *tracingDYAPI) SetFollowed(string, string, bool) (int, error) {
 	return 0, errors.New("unused")
 }
@@ -846,6 +964,15 @@ func (f *tracingDYAPI) PublishComment(dy.PublishCommentReq) (dy.Comment, error) 
 	return dy.Comment{}, errors.New("unused")
 }
 func (f *tracingDYAPI) Chats() ([]dy.Chat, error) { return nil, errors.New("unused") }
+func (f *tracingDYAPI) ShareFriends() ([]dy.Sharee, error) {
+	return nil, errors.New("unused")
+}
+func (f *tracingDYAPI) ShareTo(dy.Video, dy.Sharee, bool) error {
+	return errors.New("unused")
+}
+func (f *tracingDYAPI) SendDirectMessage(dy.Chat, string) (dy.Message, error) {
+	return dy.Message{}, errors.New("unused")
+}
 
 // #459: SearchMulti serializes video -> users -> live instead of fanning out
 // simultaneous signed requests, puts throttled aux endpoints on cooldown when
@@ -1359,6 +1486,7 @@ func TestDouyinFollowLivePlayAndHistoryMerge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = hlog.Flush() })
 	m.e.hub = hlog
 
 	// 1. 关注 page 1 prepends live followed creator with 直播中 badge ahead of videos.
@@ -1494,6 +1622,18 @@ func TestPlayLiveGameRoomDefaultsToOriginOnHEVCAndNearestQualityFallback(t *test
 	if active := activeOf(s3.Qualities); active != "流畅" {
 		t.Fatalf("h264-only live active = %q, want 流畅 (qualities=%+v)", active, s3.Qualities)
 	}
+
+	// 4. There a remembered 原画 that is HEVC gives way too, instead of playing without a picture (#1431).
+	gameRoom.Live.Streams[0].Codec = "hevc"
+	scope4 := newScope(m.e)
+	t.Cleanup(scope4.release)
+	s4, err := m.Play(t.Context(), scope4, PlayRequest{Source: ModeDouyin, ID: "live:game1", Quality: "原画"})
+	if err != nil {
+		t.Fatalf("play remembered HEVC 原画 without HEVC: %v", err)
+	}
+	if active := activeOf(s4.Qualities); active != "流畅" {
+		t.Fatalf("remembered HEVC 原画 active = %q, want 流畅 (qualities=%+v)", active, s4.Qualities)
+	}
 }
 
 // #482: Cached live rooms older than 2 minutes proactively refresh LiveRoom, and
@@ -1620,7 +1760,7 @@ func TestDouyinHiddenChannelsAndHotSearch(t *testing.T) {
 		}
 		return out
 	}
-	all := []string{"recommend", "picks", "follow", "follow_live", "live", "history", "mine"}
+	all := []string{"recommend", "app", "picks", "follow", "follow_live", "live", "history", "mine"}
 	if got := ids(); !slices.Equal(got, all) {
 		t.Fatalf("default channels = %v, want %v", got, all)
 	}
@@ -1632,7 +1772,7 @@ func TestDouyinHiddenChannelsAndHotSearch(t *testing.T) {
 	if !slices.Equal(reopened.HiddenDouyinChannels, []string{"picks", "live"}) || !reopened.HideDouyinHot {
 		t.Fatalf("reopened hidden=%v hot=%v", reopened.HiddenDouyinChannels, reopened.HideDouyinHot)
 	}
-	if got, want := ids(), []string{"recommend", "follow", "follow_live", "history", "mine"}; !slices.Equal(got, want) {
+	if got, want := ids(), []string{"recommend", "app", "follow", "follow_live", "history", "mine"}; !slices.Equal(got, want) {
 		t.Fatalf("channels with picks and live hidden = %v, want %v", got, want)
 	}
 	if hot, err := m.Hot(t.Context()); err != nil || hot != nil {
@@ -1641,7 +1781,7 @@ func TestDouyinHiddenChannelsAndHotSearch(t *testing.T) {
 
 	for _, patch := range []string{
 		`{"hiddenDouyinChannels":["bogus"]}`,
-		`{"hiddenDouyinChannels":["recommend","picks","follow","follow_live","live","history","mine"]}`,
+		`{"hiddenDouyinChannels":["recommend","app","picks","follow","follow_live","live","history","mine"]}`,
 	} {
 		if _, _, err := m.e.settings.Patch([]byte(patch)); err == nil {
 			t.Fatalf("Patch %s saved", patch)
@@ -1867,6 +2007,18 @@ func TestDouyinShortMetadataFields(t *testing.T) {
 	if card.Extra["collects"] != 41000 || card.Extra["shares"] != 19000 || card.Extra["pinned"] != true || card.Extra["pubTime"] != "2026-12-13" || card.Extra["commentSearch"] != "行者书单" {
 		t.Fatalf("shortCard extra = %+v", card.Extra)
 	}
+	if _, ok := card.Extra["ipLabel"]; ok {
+		t.Fatalf("a region Douyin did not name: %+v", card.Extra)
+	}
+	v.Place = "广东"
+	if card, sess := shortCard(e, ModeDouyin, v), shortSession(e, ModeDouyin, v, true); card.Extra["ipLabel"] != "广东" || sess.PubTime != "2026-12-13" || sess.IPLabel != "广东" {
+		t.Fatalf("posted: card %+v, session %q %q", card.Extra, sess.PubTime, sess.IPLabel)
+	}
+	undated := v
+	undated.Created = time.Unix(0, 0) // what create_time 0 parses to
+	if card, sess := shortCard(e, ModeDouyin, undated), shortSession(e, ModeDouyin, undated, true); card.Extra["pubTime"] != nil || sess.PubTime != "" {
+		t.Fatalf("no time dated %v, %q", card.Extra["pubTime"], sess.PubTime)
+	}
 	act := shortActions(v, true)
 	if act.FavoriteCount != 41000 || act.ShareCount != 19000 || act.LikeCount != 69000 || act.CommentCount != 2072 {
 		t.Fatalf("shortActions = %+v", act)
@@ -1880,5 +2032,44 @@ func TestDouyinShortMetadataFields(t *testing.T) {
 	liveSess := shortSession(e, ModeDouyin, dy.Video{ID: "l1", Author: "刚子", Live: &dy.Live{WebRID: "123", Viewers: "1019"}}, true)
 	if !liveSess.IsLive || liveSess.Subtitle != "1019 在看" {
 		t.Fatalf("live shortSession = %+v", liveSess)
+	}
+}
+
+// #864: on a slow phone every page outlives its 12s eval. Creator and SSO fall
+// through, and the last page, still loading in the WebView, must get the next
+// poll instead of failing the login with "context deadline exceeded".
+func TestDouyinQRSlowLastPageKeepsWaiting(t *testing.T) {
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	webCalls := 0
+	m := &dyMode{
+		e:       &env{profileDir: dir, settings: openSettings(filepath.Join(dir, "settings.json"))},
+		pages:   newCursorPages[dy.Video](),
+		notes:   newCursorPages[dy.Comment](),
+		videos:  newVideoCache(),
+		users:   newUserCache(),
+		nowFunc: func() time.Time { return now },
+		qrEval: func(_ context.Context, pageURL, _ string) (WebResult, error) {
+			now = now.Add(dyQRStageEvalTimeout)
+			if pageURL == dy.LoginURL {
+				webCalls++
+				if webCalls > 1 {
+					return WebResult{Value: []byte(`{"src":"data:image/png;base64,U0xPVw==","scanned":false,"expired":false,"verify":false}`)}, nil
+				}
+			}
+			return WebResult{}, context.DeadlineExceeded
+		},
+	}
+	start, err := m.QRStart(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := m.QRPoll(t.Context(), start.SessionID)
+	if err != nil || first.Status != QRWaiting {
+		t.Fatalf("first poll = %+v, %v; want waiting while the last page loads", first, err)
+	}
+	second, err := m.QRPoll(t.Context(), start.SessionID)
+	if err != nil || second.Status != QRWaiting || second.QRURL != "data:image/png;base64,U0xPVw==" {
+		t.Fatalf("second poll = %+v, %v; want the QR code", second, err)
 	}
 }

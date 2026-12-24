@@ -3,6 +3,7 @@ package dev.margbug.mydouyin.tv.ui.phone
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,6 +39,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -54,6 +58,8 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -72,6 +78,9 @@ import dev.margbug.mydouyin.tv.player.mobileDataQualityLabel
 import dev.margbug.mydouyin.tv.player.PlaybackController
 import dev.margbug.mydouyin.tv.player.danmakuLinesLabel
 import dev.margbug.mydouyin.tv.ui.AppViewModel
+import dev.margbug.mydouyin.tv.ui.DOUYIN_FILTERED_RUN_CAP
+import dev.margbug.mydouyin.tv.ui.DouyinRecommendOrient
+import dev.margbug.mydouyin.tv.ui.HongguoStart
 import dev.margbug.mydouyin.tv.ui.InterfaceMode
 import dev.margbug.mydouyin.tv.ui.ModeGroup
 import dev.margbug.mydouyin.tv.ui.ModeIcon
@@ -98,10 +107,17 @@ import dev.margbug.mydouyin.tv.ui.platformSettingsVisibility
 import dev.margbug.mydouyin.tv.ui.shortVideoSettingsHeader
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.tvboxProxySummary
+import dev.margbug.mydouyin.tv.ui.releaseSourceLabel
 import dev.margbug.mydouyin.tv.ui.youtubeQualityLabel
+import dev.margbug.mydouyin.tv.ui.DOUYIN_LIVE_QUALITIES
+import dev.margbug.mydouyin.tv.ui.PREFERRED_QUALITIES
+import dev.margbug.mydouyin.tv.ui.douyinQualityLabel
 import java.net.URI
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+/** The switch that shows or hides MyTV's 网盘 tab (#1152). */
+internal const val TVBOX_DISK_TAB_SETTING = "MyTV（影视）显示网盘页"
 
 /** The pages 设置 pushes, each with its iOS title. */
 internal enum class SettingsSubpage(val title: String) {
@@ -109,6 +125,9 @@ internal enum class SettingsSubpage(val title: String) {
     PLATFORMS("平台显隐与分组"),
     ACCOUNTS("平台账号与代理"),
     PLUGINS("插件市场"),
+    OVERLAY("界面显隐与防烧屏"),
+    GESTURES("四象限自定义手势"),
+    LOCKS("平台密码锁"),
 }
 
 // ------------------------------------------------------------------ option pickers
@@ -124,7 +143,6 @@ internal class SettingsPicker(
     val onSelect: (String) -> Unit,
 )
 
-private val PREFERRED_QUALITIES = listOf("", "4K", "2K", "1080P", "720P", "540P")
 private val HONGGUO_RESOLUTIONS = listOf(0, 1080, 720, 540, 480, 360)
 private val TIKTOK_REGIONS = listOf(
     "US" to "美国", "JP" to "日本", "GB" to "英国", "SG" to "新加坡", "TW" to "中国台湾", "KR" to "韩国", "DE" to "德国",
@@ -194,6 +212,14 @@ internal fun defaultModePicker(vm: AppViewModel): SettingsPicker {
     )
 }
 
+internal fun hongguoStartPicker(vm: AppViewModel) = SettingsPicker(
+    title = "红果默认进入页",
+    message = "下次启动或切换到红果时打开",
+    options = HongguoStart.entries.map { PickerOption(it.channel, it.label) },
+    selected = vm.hongguoStart.channel,
+    onSelect = { id -> HongguoStart.entries.find { it.channel == id }?.let(vm::chooseHongguoStart) },
+)
+
 internal fun orientationPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
     title = "屏幕方向",
     message = "浏览页面的屏幕方向；横屏视频全屏播放时仍会自动旋转",
@@ -230,7 +256,7 @@ internal fun videoScalePicker(vm: AppViewModel): SettingsPicker = SettingsPicker
             when (m) {
                 VideoScaleMode.FIT_CENTER -> "完整显示画面，四周可能留黑边"
                 VideoScaleMode.FIT_TOP -> "完整显示并贴顶，下方留给字幕与互动"
-                VideoScaleMode.CROP_ZOOM -> "铺满屏幕，裁掉超出的边缘"
+                VideoScaleMode.CROP_ZOOM -> "竖屏视频铺满屏幕，裁掉超出的边缘；横屏视频完整显示"
                 VideoScaleMode.STRETCH_FILL -> "拉伸填满屏幕，画面可能变形"
             },
         )
@@ -266,7 +292,7 @@ internal fun mobileDataQualityPicker(vm: AppViewModel): SettingsPicker = Setting
 
 internal fun tapToPausePicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
     title = "暂停手势",
-    message = "调整播放画面点击时的暂停方式",
+    message = "调整播放画面点击时的暂停方式。开着「双击点赞」时，抖音等能点赞的短视频单击暂停、双击点赞",
     options = TapToPause.entries.map { mode -> PickerOption(mode.name, mode.label) },
     selected = vm.settings.tapToPause.name,
     onSelect = { name ->
@@ -282,6 +308,30 @@ internal fun youtubeQualityPicker(vm: AppViewModel): SettingsPicker = SettingsPi
     onSelect = { key -> key.toIntOrNull()?.let { q -> vm.updateSettings { it.copy(youtubeQuality = q) } } },
 )
 
+internal fun releaseSourcePicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
+    title = "更新线路",
+    message = "更新和插件先从哪里下载，选中的不通会自动换",
+    options = (listOf("") + vm.settings.releaseSources).map { PickerOption(it, releaseSourceLabel(it)) },
+    selected = vm.settings.releaseSource,
+    onSelect = { host -> vm.updateSettings { it.copy(releaseSource = host) } },
+)
+
+internal fun douyinGridAspectPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
+    title = "推荐网格卡片比例",
+    message = "抖音「推荐」多视频网格的卡片形状",
+    options = DouyinGridAspect.entries.map { PickerOption(it.key, it.label) },
+    selected = vm.douyinGridAspect.key,
+    onSelect = { key -> vm.updateDouyinGridAspect(DouyinGridAspect.of(key)) },
+)
+
+internal fun douyinRecommendOrientPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
+    title = "推荐画幅",
+    message = "抖音「推荐」沉浸流与网格都按这里过滤，整页被滤掉时自动翻下一页，连续 $DOUYIN_FILTERED_RUN_CAP 条后暂停",
+    options = DouyinRecommendOrient.entries.map { PickerOption(it.key, it.label) },
+    selected = vm.douyinRecommendOrient.key,
+    onSelect = { key -> vm.updateDouyinRecommendOrient(DouyinRecommendOrient.of(key)) },
+)
+
 internal fun danmakuLinesPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
     title = "最多行数",
     message = "限制画面上同时显示的最大弹幕行数",
@@ -292,12 +342,30 @@ internal fun danmakuLinesPicker(vm: AppViewModel): SettingsPicker = SettingsPick
 
 internal fun preferredQualityPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
     title = "短视频偏好分辨率",
-    message = "优先请求目标档位的码率，没有时自动降一档",
+    message = "抖音与 TikTok 视频起播的清晰度，与播放页「画质」同步；没有该档时取不超过它的最高档",
     options = PREFERRED_QUALITIES.map { q ->
-        if (q.isEmpty()) PickerOption("", "自动", "按网络与画面自动选择") else PickerOption(q, q)
+        when (q) {
+            "" -> PickerOption("", douyinQualityLabel(q), "抖音自己挑选，省流量")
+            "最高画质" -> PickerOption(q, q, "视频有的最高档")
+            else -> PickerOption(q, q)
+        }
     },
     selected = vm.settings.preferredQuality,
     onSelect = { q -> vm.updateSettings { it.copy(preferredQuality = q) } },
+)
+
+internal fun douyinLiveQualityPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
+    title = "抖音直播清晰度",
+    message = "进入抖音直播间时的清晰度，与播放页「画质」同步；直播间没有该档时取不超过它的最高档",
+    options = DOUYIN_LIVE_QUALITIES.map { q ->
+        when (q) {
+            "" -> PickerOption("", douyinQualityLabel(q), "按设备与网络自动选择")
+            "最高画质" -> PickerOption(q, q, "直播间有的最高档")
+            else -> PickerOption(q, q)
+        }
+    },
+    selected = vm.settings.douyinLiveQuality,
+    onSelect = { q -> vm.updateSettings { it.copy(douyinLiveQuality = q) } },
 )
 
 internal fun tiktokRegionPicker(vm: AppViewModel): SettingsPicker = SettingsPicker(
@@ -337,14 +405,22 @@ internal fun danmakuAreaPicker(vm: AppViewModel): SettingsPicker {
     )
 }
 
-/** Shows [picker] as a draggable bottom sheet above the dock; picking an option applies it and closes. */
+/**
+ * Shows [picker] as a draggable bottom sheet above the dock; picking an option applies it and closes.
+ * A remote's keys stay in the sheet, starting on the current choice (#1029): a TV put in 触屏模式
+ * moved the settings list under the sheet instead, and could not pick TV 遥控模式 again.
+ */
 @Composable
 internal fun PhoneOptionPickerSheet(picker: SettingsPicker, onDismiss: () -> Unit) {
     val tokens = MyDouyinColors.current
     val accent = LocalAccent.current
+    val current = picker.options.firstOrNull { it.key == picker.selected } ?: picker.options.firstOrNull()
+    val currentFocus = remember { FocusRequester() }
     PhoneRootSheet {
-        PhoneBottomSheet(onDismiss = onDismiss) {
+        PhoneBottomSheet(onDismiss = onDismiss, modifier = Modifier.focusProperties { onExit = { cancelFocusChange() } }.focusGroup()) {
             val sheet = this
+            // Composed in the root sheet host, where the options are.
+            LaunchedEffect(Unit) { currentFocus.requestFocus() }
             Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 PhoneText(picker.title, style = PhoneTypography.sheetTitle)
                 PhoneText(picker.message, style = PhoneTypography.caption, color = tokens.textSecondary)
@@ -358,11 +434,16 @@ internal fun PhoneOptionPickerSheet(picker: SettingsPicker, onDismiss: () -> Uni
             ) {
                 picker.options.forEach { option ->
                     val isSelected = option.key == picker.selected
+                    var focused by remember { mutableStateOf(false) }
+                    val shape = RoundedCornerShape(MyDouyinRadius.control)
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(MyDouyinRadius.control))
+                            .clip(shape)
                             .background(if (isSelected) accent.copy(alpha = if (tokens.isDark) 0.16f else 0.08f) else Color.Transparent)
+                            .border(2.dp, if (focused) accent else Color.Transparent, shape)
+                            .then(if (option == current) Modifier.focusRequester(currentFocus) else Modifier)
+                            .onFocusChanged { focused = it.isFocused }
                             .semantics { selected = isSelected }
                             .clickable(role = Role.RadioButton) {
                                 picker.onSelect(option.key)
@@ -490,7 +571,7 @@ internal fun SettingsSwitchRow(
 }
 
 @Composable
-private fun SettingsSliderRow(
+internal fun SettingsSliderRow(
     title: String,
     valueLabel: String,
     value: Float,
@@ -537,7 +618,7 @@ internal fun SettingsSubpageHeader(title: String, onBack: () -> Unit) {
 }
 
 @Composable
-private fun SectionFooter(text: String) {
+internal fun SectionFooter(text: String) {
     PhoneText(
         text,
         style = PhoneTypography.meta,
@@ -548,7 +629,7 @@ private fun SectionFooter(text: String) {
 
 /** A pushed settings page: its bar, an optional [pinned] block that does not scroll, then the list. */
 @Composable
-private fun SubpageScaffold(
+internal fun SubpageScaffold(
     title: String,
     onBack: () -> Unit,
     pinned: (@Composable () -> Unit)? = null,
@@ -686,6 +767,7 @@ internal fun SettingsTextField(
                 singleLine = true,
                 textStyle = TextStyle(color = tokens.textPrimary, fontSize = 13.5.sp),
                 cursorBrush = SolidColor(accent),
+                visualTransformation = if (keyboardType == KeyboardType.Password) PasswordVisualTransformation() else VisualTransformation.None,
                 keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = ImeAction.Done),
                 keyboardActions = KeyboardActions(onDone = { onDone() }),
                 modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused },
@@ -807,8 +889,13 @@ internal fun PhoneAccountsProxyPage(vm: AppViewModel, onBack: () -> Unit, openPi
         item(key = "prefs") {
             val rows = buildList<@Composable () -> Unit> {
                 if (vis.showShortVideoQuality) add {
-                    SettingsValueRow(PhoneIcons.Play, "短视频偏好分辨率", s.preferredQuality.ifEmpty { "自动" }, subtitle = shortVideoSettingsHeader(hidden)) {
+                    SettingsValueRow(PhoneIcons.Play, "短视频偏好分辨率", douyinQualityLabel(s.preferredQuality), subtitle = shortVideoSettingsHeader(hidden)) {
                         openPicker(preferredQualityPicker(vm))
+                    }
+                }
+                if (vis.showDouyinOptions) add {
+                    SettingsValueRow(PhoneIcons.Play, "抖音直播清晰度", douyinQualityLabel(s.douyinLiveQuality)) {
+                        openPicker(douyinLiveQualityPicker(vm))
                     }
                 }
                 if (vis.showShortVideoSkipLive) add {
@@ -829,9 +916,30 @@ internal fun PhoneAccountsProxyPage(vm: AppViewModel, onBack: () -> Unit, openPi
                 if (Mode.HONGGUO !in hidden) add {
                     SettingsValueRow(PhoneIcons.Play, "红果偏好分辨率", hongguoResolutionLabel(s.hongguoResolution)) { openPicker(hongguoResolutionPicker(vm)) }
                 }
+                if (Mode.TVBOX !in hidden) add {
+                    SettingsSwitchRow(
+                        PhoneIcons.Tv,
+                        TVBOX_DISK_TAB_SETTING,
+                        !s.hideTvboxDisk,
+                        subtitle = if (s.hideTvboxDisk) "已隐藏 · 网盘仍可在「片源」里添加和管理" else "影视频道栏显示「网盘」页",
+                    ) { show -> set { it.copy(hideTvboxDisk = !show) } }
+                }
                 if (Mode.BILI !in hidden) add {
                     SettingsValueRow(PhoneIcons.Headphones, "B 站默认最高音质", biliAudioTierLabel(s.biliAudioQuality)) { openPicker(biliAudioPicker(vm)) }
                 }
+                if (Mode.BILI !in hidden) add {
+                    SettingsSwitchRow(
+                        PhoneIcons.SkipForward,
+                        "B 站空降助手",
+                        s.biliSponsor,
+                        subtitle = when {
+                            !s.biliSponsor -> "按社区标注跳过广告、片头与片尾，需先填写服务器"
+                            s.biliSponsorServer.isEmpty() -> "请先在下方填写服务器"
+                            else -> "自动跳过广告、片头与片尾，并在进度条上标出片段"
+                        },
+                    ) { on -> set { it.copy(biliSponsor = on) } }
+                }
+                if (Mode.BILI !in hidden && s.biliSponsor) add { BiliSponsorEditor(vm) }
                 if (Mode.YOUTUBE !in hidden) {
                     add {
                         SettingsValueRow(
@@ -842,12 +950,28 @@ internal fun PhoneAccountsProxyPage(vm: AppViewModel, onBack: () -> Unit, openPi
                         ) { openPicker(youtubeQualityPicker(vm)) }
                     }
                     add {
+                        SettingsSwitchRow(
+                            PhoneIcons.User,
+                            "播放时携带 YouTube 登录态",
+                            s.youtubeSignedPlay,
+                            subtitle = if (s.youtubeSignedPlay) "Premium 会员免前贴片广告等待，取流失败时自动改用匿名播放" else "只在 YouTube 要求验证时使用登录态",
+                        ) { on -> set { it.copy(youtubeSignedPlay = on) } }
+                    }
+                    add {
                         SettingsValueRow(
                             if (vm.youtubeList) PhoneIcons.ListIcon else PhoneIcons.Grid,
                             "YouTube 浏览布局",
                             if (vm.youtubeList) "单列列表" else "网格",
                             showChevron = false,
                         ) { vm.toggleYouTubeLayout() }
+                    }
+                    add {
+                        SettingsSwitchRow(
+                            PhoneIcons.SkipForward,
+                            "YouTube 空降助手（SponsorBlock）",
+                            vm.youtubeSponsorBlock,
+                            subtitle = "自动跳过赞助、片头与片尾，并在进度条上标出片段",
+                        ) { vm.setYouTubeSponsorBlock(it) }
                     }
                 }
                 if (vis.showDouyinOptions) {
@@ -862,6 +986,96 @@ internal fun PhoneAccountsProxyPage(vm: AppViewModel, onBack: () -> Unit, openPi
                             vm.douyinRecommendGrid,
                             subtitle = "关闭时为单视频沉浸流",
                         ) { on -> if (on != vm.douyinRecommendGrid) vm.toggleDouyinRecommendGrid() }
+                    }
+                    add {
+                        SettingsValueRow(
+                            PhoneIcons.Maximize,
+                            "推荐网格卡片比例",
+                            vm.douyinGridAspect.label,
+                            subtitle = "横屏时封面居中裁切，不拉伸",
+                        ) { openPicker(douyinGridAspectPicker(vm)) }
+                    }
+                    add {
+                        SettingsSwitchRow(
+                            PhoneIcons.EyeOff,
+                            "推荐过滤直播",
+                            vm.douyinRecommendHidesLive,
+                            subtitle = "「推荐」只留视频和图文，「直播」栏目照常显示直播间",
+                        ) { on -> vm.updateDouyinRecommendHidesLive(on) }
+                    }
+                    add {
+                        SettingsValueRow(
+                            PhoneIcons.Maximize,
+                            "推荐画幅",
+                            vm.douyinRecommendOrient.label,
+                            subtitle = "「推荐」只留竖屏或横屏视频；直播、未知尺寸和方形的视频照常显示",
+                        ) { openPicker(douyinRecommendOrientPicker(vm)) }
+                    }
+                    add {
+                        SettingsSwitchRow(
+                            PhoneIcons.Maximize,
+                            "横屏视频自动横屏播放",
+                            vm.douyinAutoLandscape,
+                            subtitle = "刷到横屏视频时转为横屏，刷回竖屏视频时恢复；屏幕方向为「自动」时生效，小窗不转屏",
+                        ) { on -> vm.updateDouyinAutoLandscape(on) }
+                    }
+                    add {
+                        SettingsSwitchRow(
+                            PhoneIcons.EyeOff,
+                            "横屏进入时自动隐藏作者信息",
+                            vm.douyinLandscapeHidesInfo,
+                            subtitle = "横屏时只留画面，轻点画面唤出作者信息与暂停键，再点收起",
+                        ) { on -> vm.updateDouyinLandscapeHidesInfo(on) }
+                    }
+                    add {
+                        SettingsSwitchRow(
+                            PhoneIcons.Comment,
+                            "评论区左右滑手势",
+                            vm.commentSwipeGestures,
+                            subtitle = "右滑退出评论区，左滑进入作者主页",
+                        ) { on -> vm.updateCommentSwipeGestures(on) }
+                    }
+                    add {
+                        SettingsSwitchRow(
+                            PhoneIcons.SkipForward,
+                            stringResource(R.string.dy_skip_ads),
+                            s.skipAds,
+                            subtitle = stringResource(R.string.dy_skip_ads_hint),
+                        ) { on -> set { it.copy(skipAds = on) } }
+                    }
+                    if (s.skipAds) {
+                        add {
+                            SettingsSwitchRow(
+                                PhoneIcons.SkipForward,
+                                stringResource(R.string.dy_skip_commerce),
+                                s.douyinFilter.skipCommerce,
+                                subtitle = stringResource(R.string.dy_skip_commerce_hint),
+                            ) { on -> set { it.copy(douyinFilter = it.douyinFilter.copy(skipCommerce = on)) } }
+                        }
+                        add {
+                            SettingsSwitchRow(PhoneIcons.SkipForward, stringResource(R.string.dy_ads_in_picks), s.douyinFilter.adsInPicks) { on ->
+                                set { it.copy(douyinFilter = it.douyinFilter.copy(adsInPicks = on)) }
+                            }
+                        }
+                    }
+                    add {
+                        var expanded by rememberSaveable { mutableStateOf(false) }
+                        val blocked = s.douyinFilter.blockedAuthors
+                        Column {
+                            SettingsValueRow(
+                                PhoneIcons.User,
+                                stringResource(R.string.dy_blocked_authors),
+                                blocked.size.toString(),
+                                subtitle = stringResource(R.string.dy_blocked_authors_hint),
+                                showChevron = false,
+                            ) { expanded = !expanded }
+                            if (expanded) blocked.forEach { author ->
+                                PhoneHairlineDivider()
+                                SettingsValueRow(PhoneIcons.User, author.label, stringResource(R.string.dy_unblock_author), showChevron = false) {
+                                    vm.unblockDouyinAuthor(author)
+                                }
+                            }
+                        }
                     }
                     vm.douyinChannelCatalog.forEach { tab ->
                         add {
@@ -924,6 +1138,37 @@ internal fun PhoneAccountsProxyPage(vm: AppViewModel, onBack: () -> Unit, openPi
                     }
                     SectionFooter("账号凭证只保存在本机，或通过局域网客厅伴侣加密同步。")
                 }
+            }
+        }
+    }
+}
+
+/** B站空降助手's server (#1140): a SponsorBlock-compatible one, none by default since bsbsb.top stopped (#1108). */
+@Composable
+private fun BiliSponsorEditor(vm: AppViewModel) {
+    val saved = vm.settings.biliSponsorServer
+    var draft by remember(saved) { mutableStateOf(saved) }
+    val dirty = draft.trim() != saved
+    val tokens = MyDouyinColors.current
+    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        PhoneText("空降助手服务器", style = PhoneTypography.body.copy(fontWeight = FontWeight.Medium), maxLines = 1)
+        PhoneText(
+            "兼容 SponsorBlock 协议。原公共服务器 bsbsb.top 已停服，请填自建或可用的服务器；连不上时视频照常播放，只是不跳过。",
+            style = PhoneTypography.meta,
+            color = tokens.textSecondary,
+        )
+        SettingsTextField(
+            value = draft,
+            onValueChange = { draft = it },
+            placeholder = "https://",
+            onDone = { if (dirty) vm.saveBiliSponsorServer(draft) },
+            keyboardType = KeyboardType.Uri,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (dirty) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                PhonePrimaryButton(label = "保存", onClick = { vm.saveBiliSponsorServer(draft) }, height = 34.dp)
+                PhoneSecondaryButton(label = "还原", onClick = { draft = saved }, height = 34.dp)
             }
         }
     }

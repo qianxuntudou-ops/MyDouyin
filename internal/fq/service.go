@@ -73,11 +73,18 @@ type Service struct {
 	sourceClient   *SourceClient
 	now            func() time.Time
 
+	externalMu sync.RWMutex
+	external   map[string]ExternalSource
+
 	commentMu              sync.Mutex
 	commentFallbackProfile *appProfile
 
 	sidecarMu sync.RWMutex
 	sidecar   *SidecarClient
+
+	shelfCheckMu  sync.Mutex
+	shelfChecked  map[string]time.Time
+	shelfChecking bool
 
 	progressMu            sync.Mutex
 	progressCooldownUntil time.Time
@@ -109,6 +116,7 @@ func NewService(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	store.paused = cfg.Paused
 	limitBytes, err := cacheLimitMBToBytes(cfg.CacheLimitMB)
 	if err != nil {
 		if cfg.CacheLimitMB < 0 {
@@ -202,6 +210,18 @@ func NewService(cfg Config) (*Service, error) {
 
 // Close waits briefly for in-flight cloud progress uploads and releases idle
 // connections held by underlying HTTP transports.
+// RecoveredFiles lists where NewService moved local state files it found
+// corrupt (#1138): the shelf or the book sources start empty instead.
+func (s *Service) RecoveredFiles() []string {
+	var out []string
+	for _, p := range []string{s.store.recovered, s.sourceStore.recovered} {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func (s *Service) Close() error {
 	s.waitProgressUploads(1500 * time.Millisecond)
 	if s.httpClient != nil {
@@ -377,6 +397,11 @@ func (s *Service) AudioPlayInfo(ctx context.Context, bookID, itemID string, tone
 			}
 		}
 	}
+	if errors.Is(err, ErrToneNotFound) {
+		// The book lists the tone but this chapter was never rendered in it,
+		// as with 成熟大叔音 past a book's first chapters.
+		err = fmt.Errorf("%w: %w", ErrNoChapterAudio, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -411,10 +436,13 @@ func (s *Service) AudioTimePoints(ctx context.Context, bookID, itemID string, to
 }
 
 // StreamTTSItem requests one page of Fanqie's official streaming TTS synthesis
-// (/reading/media/streamtts/item/) using the active signed-in session cookies.
-// On an initial request (empty TaskID), when the requested tone is unavailable
-// for the book (code 101019), it refreshes the book's tone catalog and retries
-// once with the best available fallback tone.
+// (/reading/media/streamtts/item/) with the signed-in session cookies, or
+// anonymously when signed out: Fanqie serves a signed-out reader a tone only
+// for chapters without prebuilt audio, and answers 102049 for the rest, which
+// comes back as ErrAuthRequired. On an initial request (empty TaskID), when
+// the requested tone is unavailable for the book (code 101019), it refreshes
+// the book's tone catalog and retries once with the best available fallback
+// tone.
 func (s *Service) StreamTTSItem(ctx context.Context, req StreamTTSRequest) (*StreamTTSResponse, error) {
 	req.BookID = strings.TrimSpace(req.BookID)
 	req.ItemID = strings.TrimSpace(req.ItemID)
@@ -428,11 +456,11 @@ func (s *Service) StreamTTSItem(ctx context.Context, req StreamTTSRequest) (*Str
 	if s.app == nil {
 		return nil, ErrUnavailable
 	}
-	cookieHeader, _, ok := s.auth.activeSession()
-	if !ok {
-		return nil, ErrAuthRequired
+	cookieHeader, _, signedIn := s.auth.activeSession()
+	var userID string
+	if signedIn {
+		userID = strings.TrimSpace(s.auth.Status().UserID)
 	}
-	userID := strings.TrimSpace(s.auth.Status().UserID)
 
 	requestedTone := req.ToneID
 	targetTone := req.ToneID
@@ -465,6 +493,9 @@ func (s *Service) StreamTTSItem(ctx context.Context, req StreamTTSRequest) (*Str
 			}
 		}
 	}
+	if !signedIn && errors.Is(err, ErrStreamTTSAccountGate) {
+		return nil, fmt.Errorf("%w: %w", ErrAuthRequired, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -481,7 +512,7 @@ func (s *Service) StreamTTSItem(ctx context.Context, req StreamTTSRequest) (*Str
 
 // --- Discovery, Search, Ranks & Categories ---
 
-// Search queries novel.snssdk.com (filtering genre == "0") and falls back to
+// Search queries novel.snssdk.com (novels and publications) and falls back to
 // the anonymous app book search when web search fails or returns empty, then
 // to openhongguo's "小说" search tab if both fail.
 func (s *Service) Search(ctx context.Context, query string, offset, count int) (*SearchResult, error) {
@@ -724,6 +755,9 @@ func (s *Service) BookDetail(ctx context.Context, sourceID, bookID string) (*Boo
 		}
 		return nil, err
 	}
+	if ext, ok := s.externalSource(sourceID); ok {
+		return ext.BookDetail(ctx, bookID)
+	}
 	src, ok := s.sourceStore.Get(sourceID)
 	if !ok {
 		return nil, ErrNotFound
@@ -762,6 +796,8 @@ func (s *Service) Directory(ctx context.Context, sourceID, bookID string, refres
 		if dir == nil {
 			dir, err = s.web.Directory(ctx, bookID)
 		}
+	} else if ext, ok := s.externalSource(srcID); ok {
+		dir, err = ext.Directory(ctx, bookID)
 	} else {
 		src, ok := s.sourceStore.Get(srcID)
 		if !ok {
@@ -777,6 +813,19 @@ func (s *Service) Directory(ctx context.Context, sourceID, bookID string, refres
 		s.store.HydrateProgressFromDirectory(bookID, dir)
 	}
 	return dir, nil
+}
+
+// StaleDirectory returns a disk-cached Directory regardless of TTL so callers
+// can fall back to the last known TOC when a live refresh fails offline.
+func (s *Service) StaleDirectory(sourceID, bookID string) (*Directory, bool) {
+	if s == nil || s.cache == nil {
+		return nil, false
+	}
+	dir, ok, err := s.cache.GetStaleDirectory(normalizeSourceID(sourceID), bookID)
+	if err != nil || !ok || dir == nil || len(dir.Chapters) == 0 {
+		return nil, false
+	}
+	return dir, true
 }
 
 // Chapter retrieves sanitized chapter paragraphs using the chain:
@@ -799,7 +848,7 @@ func (s *Service) Chapter(ctx context.Context, sourceID, bookID, itemID string, 
 	if !refresh && bookID != "" {
 		if cached, ok, err := s.cache.GetChapter(srcID, bookID, itemID); err != nil {
 			return nil, err
-		} else if ok {
+		} else if ok && ((cached.SourceName != SourceApp && cached.SourceName != SourceWeb) || cached.Format >= chapterPicturesFormat) {
 			return cached, nil
 		}
 	}
@@ -817,6 +866,8 @@ func (s *Service) Chapter(ctx context.Context, sourceID, bookID, itemID string, 
 		if ch == nil {
 			ch, err = s.chapterBuiltin(ctx, bookID, itemID)
 		}
+	} else if ext, ok := s.externalSource(srcID); ok {
+		ch, err = ext.Chapter(ctx, bookID, itemID)
 	} else {
 		src, ok := s.sourceStore.Get(srcID)
 		if !ok {
@@ -976,6 +1027,10 @@ func (s *Service) AddToShelf(item ShelfItem) (ShelfItem, error) {
 	return saved, err
 }
 
+func (s *Service) RemoveRecent(sourceID, bookID string) error {
+	return s.store.RemoveRecent(sourceID, bookID)
+}
+
 func (s *Service) RemoveFromShelf(sourceID, bookID string) error {
 	return s.store.RemoveFromShelf(sourceID, bookID)
 }
@@ -1004,6 +1059,10 @@ func (s *Service) ListShelf() []ShelfItem {
 	items := s.store.ListShelf()
 	s.fillShelfScoresFromCache(items)
 	return items
+}
+
+func (s *Service) ListReadOf(sourceID string) []ShelfItem {
+	return s.store.ListReadOf(sourceID)
 }
 
 func (s *Service) ListRecent(limit int) []ShelfItem {
@@ -1311,7 +1370,11 @@ func (s *Service) UploadCloudProgress(ctx context.Context, req CloudProgressUplo
 
 // UploadCloudProgressAsync dispatches a tracked best-effort cloud progress
 // upload so Close() can wait briefly for it before tearing down HTTP pools.
+// In 无痕模式 it sends nothing.
 func (s *Service) UploadCloudProgressAsync(req CloudProgressUpload, timeout time.Duration, onDone func(error)) {
+	if s.store.incognito() {
+		return
+	}
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}

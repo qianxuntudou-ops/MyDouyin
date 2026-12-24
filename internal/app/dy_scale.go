@@ -94,7 +94,9 @@ func (a *app) setVideoZoom(z float32) {
 	if !st.zoomed() && a.dyScale.option().zoom > 1 {
 		a.dyScale = dyScaleFit
 	}
-	a.toast = zoomToast(st.zoom)
+	if !a.scaleOpen { // its menu shows the zoom, and the toast would lie over the menu's buttons
+		a.toast = zoomToast(st.zoom)
+	}
 }
 
 // wheelZoom is the zoom z goes to for ev, a Ctrl/Cmd+Wheel turn or a
@@ -279,7 +281,7 @@ func (a *app) scaleMenu(c *ui.Context, w float32, live bool) {
 			a.qualityOpen, a.speedOpen, a.volumeOpen, a.dmSettingsOpen, a.chaptersOpen, a.subtitleOpen = false, false, false, false, false, false
 		}
 	}
-	barMenu(c, "scale-menu", b, &a.scaleOpen, 248, func() {
+	a.barMenu(c, "scale-menu", b, &a.scaleOpen, 248, func() {
 		if choice(c, "智能去黑边", smart).Clicked() {
 			a.resetVideoZoom()
 			if !smart {

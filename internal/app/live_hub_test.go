@@ -124,12 +124,17 @@ type stubLiveBackend struct {
 	searchResults []livepkg.SearchRoom
 	searchErr     error
 	follows       []livepkg.AccountFollows
+	followsFn     func(context.Context) []livepkg.AccountFollows
 }
 
-func (s *stubLiveBackend) AccountFollows(context.Context) []livepkg.AccountFollows {
+func (s *stubLiveBackend) AccountFollows(ctx context.Context) []livepkg.AccountFollows {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.follows)
+	fn, follows := s.followsFn, slices.Clone(s.follows)
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return follows
 }
 
 func newStubLiveBackend() *stubLiveBackend {
@@ -2089,14 +2094,13 @@ func TestMyLiveVolumeBoost300AndNoHeadroomCut(t *testing.T) {
 		t.Fatal("expected 300% on hover")
 	}
 
-	// Lower global pane gain to 40% (0.4): at 250% cell boost, effective gain
-	// reaches full 1.0 (0.4 * 2.5 = 1.0), proving >100% slider directly boosts
-	// live streams even when global/system app volume is kept low.
+	// Lower main app volume to 40% (0.4): MyLive cell volume is decoupled from
+	// main app volume (#1276), so 250% cell boost stays at 2.5 effective gain.
 	env.a.setVolume(0.4, false)
 	env.a.ml.cells[0].volume = 2.5
 	env.a.liveApplyVolume()
-	if got := getVol(); got < 0.99 || got > 1.01 {
-		t.Fatalf("effective gain at 40%% app * 250%% cell = %v, want 1.0", got)
+	if got := getVol(); got < 2.49 || got > 2.51 {
+		t.Fatalf("effective gain at 40%% app and 250%% cell = %v, want 2.5", got)
 	}
 
 	// Mute and unmute preserves boosted volume (250%), not clobbered back to 100%.
@@ -2335,4 +2339,44 @@ func TestMyLiveFullscreenSingleAndMultiRoom(t *testing.T) {
 			t.Fatalf("Esc after PiP fullscreen: fs=%v max=%d", env.a.fullScreen(), l.maximizedSlot)
 		}
 	})
+}
+
+// #1092: the stream MyLive opens can ask for a fresh address of the same
+// kind, on the line and quality it plays, once its CDN refuses the one it
+// served.
+func TestMyLiveStreamRefreshesRefusedAddress(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	var mu sync.Mutex
+	var refresh func(context.Context) (string, error)
+	var opened string
+	origOpen := env.a.openLiveStream
+	env.a.openLiveStream = func(ctx context.Context, rawURL string, opts media.StreamOptions, native bool) (players, error) {
+		mu.Lock()
+		refresh, opened = opts.RefreshLive, rawURL
+		mu.Unlock()
+		return origOpen(ctx, rawURL, opts, native)
+	}
+	env.tt.Key(ui.Cmd, ui.Key5)
+	env.settle()
+	env.a.liveOpenRoomForCell(env.a.ml.cells[0], livepkg.PlatformHuya, "880214", "", "", "", "")
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		env.settle()
+		mu.Lock()
+		done := refresh != nil
+		mu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the stream opened with no way to refresh its address")
+		}
+	}
+	fresh, err := refresh(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := env.backend.lastRequest
+	if fresh == opened || !strings.HasSuffix(fresh, "/main-2.flv") || req.QualityID != "0" {
+		t.Fatalf("refreshed %q from %q with quality %q, want the main FLV of a second resolve at quality 0", fresh, opened, req.QualityID)
+	}
 }

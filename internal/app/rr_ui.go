@@ -98,10 +98,13 @@ func (a *app) rrDock(c *ui.Context, r *rrApp, winH float32) {
 		{key: "mine", icon: iconUser, label: "我的", root: rrRootMine},
 	}
 
-	dock, look := a.dockFrame(c, "rr-dock", winH, len(items)+1, 1) // 历史 and its divider
+	dock, look := a.dockFrame(c, "rr-dock", winH, len(items)+2, 1) // 历史, 本地收藏 and their divider
 	dock.Children(func() {
-		if dockRow(c, "rr-dock:hist", iconHistory, "历史", a.hubUI.open, pal.accent, look, "") {
+		if dockRow(c, "rr-dock:hist", iconHistory, "历史", a.hubUI.open && a.hubUI.mode != hubPanelBookmarks, pal.accent, look, "") {
 			a.openHubHistory()
+		}
+		if dockRow(c, "rr-dock:local-fav", iconStar, "本地收藏", a.hubUI.open && a.hubUI.mode == hubPanelBookmarks, pal.accent, look, "") {
+			a.openHubBookmarks()
 		}
 		ui.Box(c.Key("rr-div-hist")).Height(1).Margin(2, 10).Background(pal.hairline)
 		for _, it := range items {
@@ -176,13 +179,7 @@ func (a *app) rrSearchList(c *ui.Context) {
 		return
 	}
 	q := strings.TrimSpace(a.query)
-	left, width := a.searchField(c)
-	top := float32(topBarHeight - 4)
-	if r.searchFieldEl.Valid() {
-		if b := r.searchFieldEl.Bounds(); b.W > 100 {
-			left, width, top = b.X, b.W, b.Y+b.H+4
-		}
-	}
+	left, width, top := a.searchDropdownPosition(c, r.searchFieldEl)
 
 	if q != "" {
 		var words []string
@@ -324,17 +321,16 @@ func (a *app) rrUnderlineTab(c *ui.Context, key, label string, active bool) bool
 	return btn.Clicked()
 }
 
-func (a *app) rrRefreshBtn(c *ui.Context, key string, loading bool, onClick func()) {
-	rb := ui.ButtonBase(c.Key(key)).Height(30).PaddingX(12).Gap(5).Radius(8).
-		AlignItems(ui.Center).FocusRing(false).Label(tl("刷新"))
-	rb.Background(onOff(rb.Hovered(), pal.pillHoverBg, pal.pillBg)).Border(1, pal.pillBorder)
-	rb.Children(func() {
-		spinningRefresh(c, rb, iconRefresh, 13).TextColor(onOff(rb.Hovered(), pal.accent, pal.text))
-		ui.Text(c, tl(onOff(loading, "刷新中", "刷新"))).FontSize(12.5).FontWeight(500).
-			TextColor(onOff(rb.Hovered(), pal.accent, pal.text)).SingleLine()
-	})
-	if rb.Clicked() && onClick != nil {
-		onClick()
+func (a *app) rrRefreshKey() {
+	r := a.rr
+	if r == nil || r.svc == nil {
+		return
+	}
+	switch top := r.top(); {
+	case top == nil:
+		a.rrSelectRoot(r.root)
+	case top.kind == rrPageSearch:
+		a.rrLoadSearch(top, true)
 	}
 }
 
@@ -411,18 +407,6 @@ func (a *app) rrHomeView(c *ui.Context, r *rrApp) {
 			} else {
 				ui.Text(c, tl("精选发现")).FontSize(16).FontWeight(700).TextColor(pal.strong).Grow(1)
 			}
-			loading := r.chanLoading
-			if ch, ok := r.activeChannel(); ok {
-				f := r.homeFeed(rrChannelFeedKey(ch))
-				loading = loading || (f.loading && len(f.sections) == 0 && len(f.banners) == 0)
-			}
-			a.rrRefreshBtn(c, "rr-home-refresh", loading, func() {
-				if len(r.channels) == 0 {
-					a.rrLoadChannels()
-				} else if ch, ok := r.activeChannel(); ok {
-					a.rrLoadHome(ch, true)
-				}
-			})
 		})
 		ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
 	})
@@ -549,7 +533,20 @@ func (a *app) rrBannerStrip(c *ui.Context, r *rrApp, feedKey string, banners []r
 		for i, bn := range banners {
 			card := ui.ButtonBase(c.Key(fmt.Sprintf("rr-bn:%d:%s:%s", i, bn.ID, bn.DramaID))).
 				Width(348).Height(192).Radius(12).Clip().FocusRing(false).Label(tl(rrFirstNonEmpty(bn.Title, "精选推荐")))
-			a.coverMenu(card, r.img, bn.CoverURL, "人人视频", bn.Title, bn.DramaID)
+			var openInTab func(bool)
+			if bn.DramaID != "" {
+				d := rr.Drama{
+					ID:       bn.DramaID,
+					Title:    bn.Title,
+					Subtitle: bn.Subtitle,
+					CoverURL: bn.CoverURL,
+				}
+				openInTab = func(bg bool) { a.browserOpenRRDramaTab(d, bg) }
+			} else if bn.Title != "" {
+				q := bn.Title
+				openInTab = func(bg bool) { a.browserOpenSearchTab(modeRenren, q, bg) }
+			}
+			a.browserCardWithCoverMenu(card, r.img, bn.CoverURL, "人人视频", bn.Title, bn.DramaID, openInTab)
 			hovered := card.Hovered()
 			card.Background(pal.well).
 				Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder)).
@@ -560,7 +557,7 @@ func (a *app) rrBannerStrip(c *ui.Context, r *rrApp, feedKey string, banners []r
 			card.Children(func() {
 				if r.img != nil && bn.CoverURL != "" {
 					if bmp := r.img.getSized(bn.CoverURL, coverEdge); bmp != nil {
-						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 					}
 				}
 				if hovered {
@@ -583,7 +580,7 @@ func (a *app) rrBannerStrip(c *ui.Context, r *rrApp, feedKey string, banners []r
 					})
 				})
 			})
-			if card.Clicked() {
+			if card.Clicked() && !a.browserHandleCardClick(card, openInTab) {
 				if bn.DramaID != "" {
 					a.rrOpenDrama(rr.Drama{
 						ID:       bn.DramaID,
@@ -641,9 +638,6 @@ func (a *app) rrFilterView(c *ui.Context, r *rrApp) {
 								a.rrResetFilters()
 							}
 						}
-						a.rrRefreshBtn(c, "rr-filter-refresh", r.filterList != nil && r.filterList.loading && len(r.filterList.items) == 0, func() {
-							a.rrLoadFilterResults(true)
-						})
 					}
 				})
 			}
@@ -694,18 +688,6 @@ func (a *app) rrRankView(c *ui.Context, r *rrApp) {
 						if a.rrUnderlineTab(c, fmt.Sprintf("rr-rc:%d:%d", i, item.ID), item.Name, r.rankContainerIdx == i) {
 							a.rrSelectRankContainer(i)
 						}
-					}
-				})
-				loading := false
-				if hasBoard {
-					l := r.rankList(bd.ID)
-					loading = l.loading && len(l.items) == 0
-				}
-				a.rrRefreshBtn(c, "rr-rank-refresh", loading, func() {
-					if hasBoard {
-						a.rrLoadRankList(bd.ID, true)
-					} else {
-						a.rrLoadRankHome()
 					}
 				})
 			})
@@ -803,7 +785,11 @@ func (a *app) rrRankCard(c *ui.Context, r *rrApp, idx int, d rr.Drama) {
 	btn := ui.ButtonBase(c.Key(fmt.Sprintf("rr-rank-card:%d:%s", idx, d.ID))).Row().
 		Grow(1).Basis(0).MinWidth(0).Padding(12).Gap(14).Radius(14).
 		AlignItems(ui.Stretch).Justify(ui.Start).FocusRing(false).Label(tl(d.Title))
-	a.coverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID)
+	var openInTab func(bool)
+	if strings.TrimSpace(d.ID) != "" {
+		openInTab = func(bg bool) { a.browserOpenRRDramaTab(d, bg) }
+	}
+	a.browserCardWithCoverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID, openInTab)
 	hovered := btn.Hovered()
 	btn.Background(onOff(hovered, pal.hover, pal.raised)).
 		Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder))
@@ -812,7 +798,7 @@ func (a *app) rrRankCard(c *ui.Context, r *rrApp, idx int, d rr.Drama) {
 		ui.Box(c).Size(84, 126).Shrink(0).Radius(8).Clip().Background(pal.well).Children(func() {
 			if r.img != nil && d.CoverURL != "" {
 				if bmp := r.img.getSized(d.CoverURL, thumbEdge); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 			}
 			ui.Row(c).Absolute().Top(0).Left(0).MinWidth(26).Height(24).PaddingX(7).Radius(8, 0, 8, 0).Center().
@@ -866,7 +852,7 @@ func (a *app) rrRankCard(c *ui.Context, r *rrApp, idx int, d rr.Drama) {
 			})
 		})
 	})
-	if btn.Clicked() {
+	if btn.Clicked() && !a.browserHandleCardClick(btn, openInTab) {
 		a.rrOpenDrama(d)
 	}
 }
@@ -883,9 +869,6 @@ func (a *app) rrSearchView(c *ui.Context, r *rrApp, p *rrPage) {
 				ui.Text(c, tl(fmt.Sprintf("已找到 %d 部", len(p.search.items)))).FontSize(12.5).TextColor(pal.faint).SingleLine()
 			}
 			ui.Spacer(c)
-			a.rrRefreshBtn(c, "rr-search-refresh", p.search != nil && p.search.loading && len(p.search.items) == 0, func() {
-				a.rrLoadSearch(p, true)
-			})
 		})
 		ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
 	})
@@ -912,9 +895,17 @@ func (a *app) rrMineView(c *ui.Context, r *rrApp) {
 	ui.Column(c.Key("rr-mine-head-wrap")).FillWidth().Children(func() {
 		ui.Row(c.Key("rr-mine-head")).Height(46).Padding(0, inset+barGutter, 0, inset).Gap(22).AlignItems(ui.Center).Children(func() {
 			for i, lbl := range tabs {
-				if a.rrUnderlineTab(c, fmt.Sprintf("rr-mine-tab:%d", i), lbl, r.mineTab == i) && r.mineTab != i {
-					r.mineTab = i
-					a.rrEnsureMineLoaded()
+				if a.rrUnderlineTab(c, fmt.Sprintf("rr-mine-tab:%d", i), lbl, r.mineTab == i) {
+					if r.mineTab == i {
+						if r.mineTab == 1 {
+							a.rrLoadFavorites(true)
+						} else {
+							a.rrLoadHistory(true)
+						}
+					} else {
+						r.mineTab = i
+						a.rrEnsureMineLoaded()
+					}
 				}
 			}
 			ui.Spacer(c)
@@ -934,18 +925,6 @@ func (a *app) rrMineView(c *ui.Context, r *rrApp) {
 			if accBtn.Clicked() {
 				r.accountOpen = true
 			}
-
-			loading := r.historyLoading && len(r.historyItems) == 0
-			if r.mineTab == 1 {
-				loading = r.favList != nil && r.favList.loading && len(r.favList.items) == 0
-			}
-			a.rrRefreshBtn(c, "rr-mine-refresh", loading, func() {
-				if r.mineTab == 1 {
-					a.rrLoadFavorites(true)
-				} else {
-					a.rrLoadHistory(true)
-				}
-			})
 		})
 		ui.Box(c).FillWidth().Height(1).Background(pal.hairline)
 	})
@@ -1032,7 +1011,22 @@ func (a *app) rrHistoryCard(c *ui.Context, r *rrApp, idx int, it rr.HistoryItem)
 	btn := ui.ButtonBase(c.Key(fmt.Sprintf("rr-hist:%d:%s:%s", idx, it.DramaID, it.EpisodeSID))).Row().
 		Grow(1).Basis(0).MinWidth(0).Padding(12, 14).Gap(14).Radius(14).
 		AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(it.Title))
-	a.coverMenu(btn, r.img, it.CoverURL, "人人视频", it.Title, it.DramaID)
+	var openInTab func(bool)
+	if strings.TrimSpace(it.DramaID) != "" {
+		openInTab = func(bg bool) {
+			resume := it.Position
+			if it.Finished {
+				resume = 0
+			}
+			a.browserOpenRRDramaAtTab(rr.Drama{
+				ID:        it.DramaID,
+				Title:     it.Title,
+				CoverURL:  it.CoverURL,
+				DramaType: it.DramaType,
+			}, it.EpisodeSID, it.EpisodeNo, resume, bg)
+		}
+	}
+	a.browserCardWithCoverMenu(btn, r.img, it.CoverURL, "人人视频", it.Title, it.DramaID, openInTab)
 	hovered := btn.Hovered()
 	btn.Background(onOff(hovered, pal.hover, pal.raised)).
 		Border(1, onOff(hovered, pal.cardHoverBd, pal.cardBorder))
@@ -1049,7 +1043,7 @@ func (a *app) rrHistoryCard(c *ui.Context, r *rrApp, idx int, it rr.HistoryItem)
 		ui.Box(c).Size(66, 98).Shrink(0).Radius(8).Clip().Background(pal.well).Children(func() {
 			if r.img != nil && it.CoverURL != "" {
 				if bmp := r.img.getSized(it.CoverURL, thumbEdge); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 			}
 			if pct > 0 {
@@ -1090,7 +1084,7 @@ func (a *app) rrHistoryCard(c *ui.Context, r *rrApp, idx int, it rr.HistoryItem)
 		})
 	})
 
-	if btn.Clicked() {
+	if btn.Clicked() && !a.browserHandleCardClick(btn, openInTab) {
 		openDrama()
 	}
 }
@@ -1194,7 +1188,11 @@ func (a *app) rrDramaCard(c *ui.Context, r *rrApp, d rr.Drama, onRemove func(rr.
 	wrap.Children(func() {
 		btn := ui.ButtonBase(c.Key("open")).Column().AlignItems(ui.Stretch).Justify(ui.Start).
 			Gap(8).FocusRing(false).Label(tl(d.Title))
-		a.coverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID)
+		var openInTab func(bool)
+		if strings.TrimSpace(d.ID) != "" {
+			openInTab = func(bg bool) { a.browserOpenRRDramaTab(d, bg) }
+		}
+		a.browserCardWithCoverMenu(btn, r.img, d.CoverURL, "人人视频", d.Title, d.ID, openInTab)
 		hovered := btn.Hovered()
 		btn.Children(func() {
 			// 2:3 vertical movie/drama poster with hover elevation & border highlight
@@ -1207,7 +1205,7 @@ func (a *app) rrDramaCard(c *ui.Context, r *rrApp, d rr.Drama, onRemove func(rr.
 			cover.Children(func() {
 				if r.img != nil && d.CoverURL != "" {
 					if bmp := r.img.getSized(d.CoverURL, coverEdge); bmp != nil {
-						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 					}
 				}
 				if hovered {
@@ -1251,7 +1249,7 @@ func (a *app) rrDramaCard(c *ui.Context, r *rrApp, d rr.Drama, onRemove func(rr.
 				ui.Text(c, tl(meta)).FontSize(11.5).TextColor(pal.faint).SingleLine()
 			}
 		})
-		if btn.Clicked() {
+		if btn.Clicked() && !a.browserHandleCardClick(btn, openInTab) {
 			a.rrOpenDrama(d)
 		}
 

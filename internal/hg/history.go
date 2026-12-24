@@ -10,17 +10,23 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"douyin/internal/hub"
 )
 
 const maxNonFavoriteHistory = 200
 
-// cloudRegressGrace is the minimum age advantage a lower-progress cloud record
-// needs before it can move a device's further-ahead local episode or position
-// backward, avoiding stale concurrent-device writes regressing progress (#505).
-const cloudRegressGrace = 2 * time.Minute
+// Ahead reports whether episode ep at pos is further into a series than
+// episode otherEp at otherPos: a later episode, or further into the same one.
+func Ahead(ep int, pos time.Duration, otherEp int, otherPos time.Duration) bool {
+	return ep > otherEp || ep == otherEp && pos > otherPos
+}
 
 // ShouldPreferCloudProgress reports whether a cloud watch record should
-// replace the device's local WatchEntry.
+// replace the device's local WatchEntry. Sync only moves a series forward,
+// whichever record is newer (#1026): a device continuing from a stale record
+// must not pull the others back. The one way back is a rewind chosen here
+// (Rewind), which records made before it do not undo.
 func ShouldPreferCloudProgress(local WatchEntry, hasLocal bool, cloud CloudProgress) bool {
 	if cloud.Series.ID == "" || cloud.EpisodeIndex <= 0 {
 		return false
@@ -28,23 +34,13 @@ func ShouldPreferCloudProgress(local WatchEntry, hasLocal bool, cloud CloudProgr
 	if !hasLocal || !hasWatchHistory(local) {
 		return true
 	}
-	if cloud.UpdatedAt.IsZero() {
-		return cloud.EpisodeIndex > local.EpisodeIndex ||
-			(cloud.EpisodeIndex == local.EpisodeIndex && cloud.Position > local.Position)
-	}
-	if !cloud.UpdatedAt.After(local.UpdatedAt) {
+	if !Ahead(cloud.EpisodeIndex, cloud.Position, local.EpisodeIndex, local.Position) {
 		return false
 	}
-	if cloud.EpisodeIndex > local.EpisodeIndex {
-		return true
-	}
-	if cloud.EpisodeIndex == local.EpisodeIndex && cloud.Position >= local.Position {
-		return true
-	}
-	return cloud.UpdatedAt.Sub(local.UpdatedAt) >= cloudRegressGrace
+	return local.RewoundAt.IsZero() || cloud.UpdatedAt.After(local.RewoundAt)
 }
 
-// MergeCloudHistory writes newer or further-ahead cloud watch records into the
+// MergeCloudHistory writes further-ahead cloud watch records into the
 // local store and schedules persistence to disk. Entries removed locally via
 // RemoveHistory stay hidden until cloud has a strictly newer watch (#348).
 func (s *HistoryStore) MergeCloudHistory(items []CloudProgress) int {
@@ -80,7 +76,7 @@ func (s *HistoryStore) MergeCloudHistory(items []CloudProgress) int {
 			}
 			entry.MarkCloudProgress(p.EpisodeIndex, p.Position, p.Duration)
 			entry.SetEpisodeProgress(p.EpisodeID, p.EpisodeIndex, p.Position)
-			if !p.UpdatedAt.IsZero() {
+			if p.UpdatedAt.After(entry.UpdatedAt) {
 				entry.UpdatedAt = p.UpdatedAt
 			} else if entry.UpdatedAt.IsZero() {
 				entry.UpdatedAt = s.now()
@@ -101,12 +97,38 @@ func (s *HistoryStore) MergeCloudHistory(items []CloudProgress) int {
 				changed++
 			}
 		}
+		if at, unfollowed := s.unfollowed[id]; unfollowed && p.UpdatedAt.After(at) {
+			delete(s.unfollowed, id)
+			changed++
+		}
 	}
 	if changed > 0 {
 		s.pruneLocked()
 		s.scheduleSaveLocked()
 	}
 	return changed
+}
+
+// MergeSynced takes in the dramas on a timeline another device shares
+// (a companion pairing's hub.Log) as MergeCloudHistory takes the account's:
+// a record further ahead moves a drama on, a rewind chosen here stands. The
+// 历史 card and 继续观看 then agree on where it goes on (#1156).
+func (s *HistoryStore) MergeSynced(items []hub.Item) int {
+	var progress []CloudProgress
+	for _, it := range items {
+		if it.Source != hub.Hongguo {
+			continue
+		}
+		progress = append(progress, CloudProgress{
+			Series:       Series{ID: it.ID, Title: it.Title, CoverURL: it.Cover},
+			EpisodeIndex: it.Episode,
+			Position:     it.Progress,
+			Duration:     it.Duration,
+			UpdatedAt:    it.WatchedAt,
+			EpisodeCount: it.TotalEpisodes,
+		})
+	}
+	return s.MergeCloudHistory(progress)
 }
 
 type WatchEntry struct {
@@ -120,7 +142,10 @@ type WatchEntry struct {
 	Duration     time.Duration `json:"duration,omitempty"`
 	Position     time.Duration `json:"position,omitempty"`
 	UpdatedAt    time.Time     `json:"updated_at,omitempty"`
-	Favorited    bool          `json:"favorited,omitempty"`
+	// RewoundAt is when the user here last chose an earlier point than the
+	// series had reached (选集, 从头播放); records from before it stay behind.
+	RewoundAt time.Time `json:"rewound_at,omitzero"`
+	Favorited bool      `json:"favorited,omitempty"`
 	// FavoritedAt is when the series was followed here; zero for one followed
 	// before it was kept, which is older than any it dates (#841).
 	FavoritedAt time.Time `json:"favorited_at,omitzero"`
@@ -245,6 +270,8 @@ func (e WatchEntry) HasWatched(id string, index int) bool {
 type historyFile struct {
 	Entries []WatchEntry         `json:"entries"`
 	Hidden  map[string]time.Time `json:"hidden,omitempty"`
+
+	Unfollowed map[string]time.Time `json:"unfollowed,omitempty"`
 }
 
 type HistoryStore struct {
@@ -261,6 +288,8 @@ type HistoryStore struct {
 	saving   bool
 	saveDone chan struct{}
 	writeFn  func(path string, data []byte) error
+
+	unfollowed map[string]time.Time
 }
 
 func NewHistoryStore(path string) (*HistoryStore, error) {
@@ -270,6 +299,8 @@ func NewHistoryStore(path string) (*HistoryStore, error) {
 		hidden:  map[string]time.Time{},
 		now:     time.Now,
 		writeFn: atomicWriteFile,
+
+		unfollowed: map[string]time.Time{},
 	}
 	if path == "" {
 		return s, nil
@@ -297,24 +328,33 @@ func NewHistoryStore(path string) (*HistoryStore, error) {
 	for id, at := range payload.Hidden {
 		s.hidden[id] = at
 	}
+	for id, at := range payload.Unfollowed {
+		s.unfollowed[id] = at
+	}
 	return s, nil
 }
 
 func (s *HistoryStore) RecordProgress(series Series, ep Episode, pos time.Duration) error {
-	if err := s.recordProgressMemory(series, ep, pos, false); err != nil {
+	if err := s.recordProgressMemory(series, ep, pos, false, false); err != nil {
 		return err
 	}
 	return s.flushOnce()
+}
+
+// Rewind records the user choosing ep at pos, behind where the series was:
+// the one way its progress goes back, which sync then keeps (#1026).
+func (s *HistoryStore) Rewind(series Series, ep Episode, pos time.Duration) error {
+	return s.recordProgressMemory(series, ep, pos, true, true)
 }
 
 // RecordProgressAsync updates in-memory watch progress immediately and flushes
 // to disk on a single coalesced background writer so UI-thread checkpoints
 // never stall on filesystem or antivirus I/O.
 func (s *HistoryStore) RecordProgressAsync(series Series, ep Episode, pos time.Duration) error {
-	return s.recordProgressMemory(series, ep, pos, true)
+	return s.recordProgressMemory(series, ep, pos, true, false)
 }
 
-func (s *HistoryStore) recordProgressMemory(series Series, ep Episode, pos time.Duration, async bool) error {
+func (s *HistoryStore) recordProgressMemory(series Series, ep Episode, pos time.Duration, async, rewind bool) error {
 	if series.ID == "" {
 		return fmt.Errorf("hg: missing series id")
 	}
@@ -348,7 +388,11 @@ func (s *HistoryStore) recordProgressMemory(series Series, ep Episode, pos time.
 	}
 	entry.SetEpisodeProgress(ep.ID, ep.Index, pos)
 	entry.UpdatedAt = s.now()
+	if rewind {
+		entry.RewoundAt = entry.UpdatedAt
+	}
 	delete(s.hidden, series.ID)
+	delete(s.unfollowed, series.ID)
 	s.entries[series.ID] = entry
 	s.pruneLocked()
 	if async {
@@ -438,8 +482,10 @@ func (s *HistoryStore) ToggleFavorite(series Series) (bool, error) {
 		if !hasWatchHistory(entry) || entry.UpdatedAt.IsZero() {
 			entry.UpdatedAt = entry.FavoritedAt
 		}
+		delete(s.unfollowed, series.ID)
 	} else {
 		entry.FavoritedAt = time.Time{}
+		s.unfollowed[series.ID] = s.now()
 	}
 
 	if !entry.Favorited && !hasWatchHistory(entry) {
@@ -517,6 +563,33 @@ func (s *HistoryStore) HiddenAt(seriesID string) (time.Time, bool) {
 	defer s.mu.RUnlock()
 	at, ok := s.hidden[seriesID]
 	return at, ok
+}
+
+// UnfollowedAt is when the user explicitly unfollowed seriesID (#1267).
+func (s *HistoryStore) UnfollowedAt(seriesID string) (time.Time, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	at, ok := s.unfollowed[seriesID]
+	return at, ok
+}
+
+// SetUnfollowed records or clears an explicit unfollow for seriesID (#1267).
+func (s *HistoryStore) SetUnfollowed(seriesID string, on bool) error {
+	if seriesID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	if on {
+		s.unfollowed[seriesID] = s.now()
+	} else if _, ok := s.unfollowed[seriesID]; !ok {
+		s.mu.Unlock()
+		return nil
+	} else {
+		delete(s.unfollowed, seriesID)
+	}
+	s.dirty = true
+	s.mu.Unlock()
+	return s.flushOnce()
 }
 
 // RemoveHistory takes seriesID out of history: its progress here goes, a
@@ -615,12 +688,13 @@ func (s *HistoryStore) flushOnce() error {
 		entries = append(entries, cloneWatchEntry(entry))
 	}
 	hidden := maps.Clone(s.hidden)
+	unfollowed := maps.Clone(s.unfollowed)
 	s.dirty = false
 	writeFn := s.writeFn
 	s.mu.Unlock()
 
 	sortEntriesNewestFirst(entries)
-	data, err := json.Marshal(historyFile{Entries: entries, Hidden: hidden})
+	data, err := json.Marshal(historyFile{Entries: entries, Hidden: hidden, Unfollowed: unfollowed})
 	if err != nil {
 		return err
 	}

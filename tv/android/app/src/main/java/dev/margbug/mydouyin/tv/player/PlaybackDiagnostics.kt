@@ -29,6 +29,8 @@ internal class PlaybackDiagnostics(private val currentSession: () -> PlaySession
     private var summary = "暂无播放记录"
     private var videoDecoder = "—"
     private var audioDecoder = "—"
+    /** The view the video is drawn on: an old decoder can garble one and not the other (#734, #1422). */
+    var videoOutput = "—"
     private var resolution = "—"
     private var dropped = 0L
     private var buffer = "—"
@@ -83,7 +85,10 @@ internal class PlaybackDiagnostics(private val currentSession: () -> PlaySession
         buffer = "$state  ${(player.bufferedPosition - player.currentPosition).coerceAtLeast(0)} ms"
     }
 
-    fun record(error: PlaybackException) = record(formatPlaybackErrorRecord(error))
+    /** Live errors name their room: by the time of a report the last play is often another video (#1451). */
+    fun record(error: PlaybackException) = record(
+        formatPlaybackErrorRecord(error) + currentSession()?.takeIf { it.isLive }?.let { "  [直播 ${it.source.id} ${it.id}]" }.orEmpty(),
+    )
 
     private fun formatPlaybackErrorRecord(error: PlaybackException): String = buildString {
         append("${error.errorCodeName} (${error.errorCode})")
@@ -101,13 +106,15 @@ internal class PlaybackDiagnostics(private val currentSession: () -> PlaySession
         }
     }
 
+    @Synchronized
     fun record(code: String) {
-        if (events.size == 10) events.removeFirst()
+        if (events.size == LOCAL_MAX_EVENTS) events.removeFirst()
         val time = SimpleDateFormat("MM-dd HH:mm:ss", Locale.ROOT).format(Date())
-        events.addLast("$time  $code")
+        events.addLast("$time  ${safeText(code)}")
     }
 
-    fun report(context: Context): String = buildString {
+    @Synchronized
+    fun report(context: Context, extraEvents: List<String> = emptyList()): String = buildString {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         appendLine("MyDouyin ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
         appendLine("设备  ${Build.MANUFACTURER} ${Build.MODEL}")
@@ -118,18 +125,24 @@ internal class PlaybackDiagnostics(private val currentSession: () -> PlaySession
         appendLine("\n最近播放")
         appendLine(summary)
         appendLine("视频解码器  $videoDecoder")
+        appendLine("视频输出  $videoOutput")
         appendLine("音频解码器  $audioDecoder")
+        appendLine("本机 HEVC 解码器  ${hevcDecoders()?.joinToString()?.ifEmpty { "无" } ?: "未知"}")
         appendLine("分辨率  $resolution")
         appendLine("累计掉帧  $dropped")
         appendLine("缓冲  $buffer")
         appendLine("\n最近错误与恢复")
-        append(events.joinToString("\n").ifEmpty { "暂无" })
+        val merged = LinkedHashSet<String>(events.size + extraEvents.size)
+        merged.addAll(events)
+        extraEvents.map { safeText(it) }.filter { it.isNotBlank() }.forEach { merged.add(it) }
+        append(merged.toList().takeLast(MAX_MERGED_EVENTS).joinToString("\n").ifEmpty { "暂无" })
     }
 
     suspend fun nativeSummary(context: Context): String = withContext(Dispatchers.IO) {
         val dir = CoreRuntime.dataDir(context)
-        val stderr = NativeCrash.tail(dir.resolve(NativeCrash.STDERR_LOG), 6).ifEmpty {
-            NativeCrash.tail(dir.resolve(NativeCrash.STDERR_PREV), 6)
+        // Six lines lost a refused comment or login behind the core's next few logs (#864).
+        val stderr = NativeCrash.tail(dir.resolve(NativeCrash.STDERR_LOG), STDERR_LINES).ifEmpty {
+            NativeCrash.tail(dir.resolve(NativeCrash.STDERR_PREV), STDERR_LINES)
         }
         val lines = stderr + NativeCrash.readCrashBuffer().take(10)
         if (lines.isEmpty()) "" else lines.joinToString("\n", prefix = "\n\n内核 stderr / 崩溃摘要\n") { safeText(it) }
@@ -139,6 +152,12 @@ internal class PlaybackDiagnostics(private val currentSession: () -> PlaySession
         .replace(Regex("""(?i)\b(?:https?|wss?)://\S+"""), "[链接已隐藏]")
         .replace(Regex("""(?i)(authorization|cookie|token|sessionid|password|secret|bearer)\b.*"""), "[已隐藏]")
         .take(240)
+
+    private companion object {
+        const val STDERR_LINES = 40
+        const val LOCAL_MAX_EVENTS = 10
+        const val MAX_MERGED_EVENTS = 25
+    }
 }
 
 /** Require sustained playback with an audio track and no video output. A seek or pause starts a new window. */

@@ -71,8 +71,8 @@ final class ModeSwitcherPill: UIControl {
             chevronView.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: ModeSwitcherPill, _) in
-            self.updateBorder()
+        observeUserInterfaceStyleChange { view in
+            view.updateBorder()
         }
         updateBorder()
     }
@@ -91,7 +91,7 @@ final class ModeSwitcherPill: UIControl {
     }
 
     func configure(mode: ModeID) {
-        iconView.image = UIImage(named: mode.iconAssetName)
+        ModeIcon.apply(mode, to: iconView)
         titleLabel.text = mode.label
         accentDot.backgroundColor = Theme.accent(for: mode)
         accessibilityLabel = "当前模式 \(mode.label)，点击切换平台"

@@ -24,6 +24,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/companion"
+	"douyin/internal/davsync"
 	"douyin/internal/dy"
 	"douyin/internal/fq"
 	"douyin/internal/fq/tts"
@@ -254,8 +255,10 @@ func (a *app) companionClientEngineURL() string {
 	return a.comp.cli.client.EngineURL()
 }
 
-func (a *app) onCompanionClientEvent(_ companion.Event) {
-	// Desktop client currently consumes config/session/history/engine relay.
+func (a *app) onCompanionClientEvent(ev companion.Event) {
+	if ev.Type == companion.EvHistory {
+		a.post(a.companionClientHistoryChanged)
+	}
 }
 
 func (a *app) onCompanionClientStatus(client *companion.Client, runCtx context.Context, online bool) {
@@ -351,6 +354,7 @@ func (a *app) mergeCompanionHubHistory(merged []hub.Item) int {
 	if len(items) > 0 {
 		a.hub.RecordBatch(items)
 		a.hubRev++
+		a.hgTakeSyncedHistory()
 	}
 	return len(merged)
 }
@@ -1008,7 +1012,7 @@ func isPCAdditiveOrSettingsPath(rel string) bool {
 		companionTVBoxStatePath:
 		return true
 	}
-	return false
+	return davsync.IsAccountList(rel) || companion.IsPluginAuthOrStatePath(rel)
 }
 
 func parsePCRemoteSettings(raw []byte) (pcCompanionSettings, error) {
@@ -1130,7 +1134,7 @@ func classifyPCTouchedPath(rel string, tm *pcTouchedModes) {
 		tm.tv = true
 	case strings.HasPrefix(rel, "Douyin/plugins/"):
 		tm.plugins = true
-	case strings.HasPrefix(rel, "Douyin/") && (strings.HasSuffix(rel, "-session.json") || strings.HasSuffix(rel, "-history.json")):
+	case companion.IsPluginAuthOrStatePath(rel):
 		tm.plugins = true
 	}
 }
@@ -1190,6 +1194,11 @@ func (a *app) importPCCompanionFilesWithCleanup(files []companion.File, ds pcCom
 		}
 		a.plugins = nil
 	}
+
+	valid = davsync.MergeAccountLists(valid, func(rel string) []byte {
+		b, _ := os.ReadFile(filepath.Join(profileDir, filepath.FromSlash(strings.TrimPrefix(rel, "Douyin/"))))
+		return b
+	})
 
 	// Clean stale managed files removed when switching companions.
 	for _, rel := range staleManaged {
@@ -1292,10 +1301,32 @@ func (a *app) importPCCompanionFilesWithCleanup(files []companion.File, ds pcCom
 		default:
 			if rest, ok := strings.CutPrefix(rel, "Douyin/"); ok {
 				dest := filepath.Join(profileDir, filepath.FromSlash(rest))
+				if pluginID, ok := companion.PluginSessionIDFromPath(rel); ok {
+					if !companion.InspectPluginSession(pluginID, f.Data).LoggedIn {
+						continue
+					}
+					if err := writeCompanionFileAtomic(dest, f.Data); err != nil {
+						return n, managed, setProxy, setTTS, err
+					}
+					n++
+					continue
+				}
+				if _, ok := companion.PluginSecretsIDFromPath(rel); ok {
+					if !companion.HasPluginSecrets(f.Data) {
+						continue
+					}
+					if err := writeCompanionFileAtomic(dest, f.Data); err != nil {
+						return n, managed, setProxy, setTTS, err
+					}
+					n++
+					continue
+				}
 				if err := writeCompanionFileAtomic(dest, f.Data); err != nil {
 					return n, managed, setProxy, setTTS, err
 				}
-				managed = append(managed, rel)
+				if !isPCAdditiveOrSettingsPath(rel) {
+					managed = append(managed, rel)
+				}
 				n++
 			}
 		}

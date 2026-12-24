@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -29,7 +30,8 @@ import (
 // Installing leaves the running app as it is: the new version runs once the
 // app relaunches. So the download goes on behind the video once the dialog
 // is closed, and the app relaunches only when asked, opening what was
-// playing again where it was (#131).
+// playing again where it was (#131). With 自动下载更新 on, a found version
+// downloads that way by itself, leaving only 重启更新 to click (#1015).
 
 // updateEvery is how often the app checks again while it runs.
 // updateStaleAfter is how long a cached update check stays fresh before
@@ -50,6 +52,9 @@ type release struct {
 type updates struct {
 	check            func(context.Context) (*release, error) // nil while the build cannot update; a nil release when up to date
 	auto             bool                                    // checking by itself (the settings)
+	source           string                                  // 更新线路, a host of netproxy.ReleaseSources; "" is 自动
+	autoDownload     bool                                    // downloading a found version by itself (the settings, #1015)
+	autoTried        string                                  // the version a download by itself was started for, once
 	checking         bool
 	latest           bool   // the last check found nothing newer
 	checkErr         string // why the last check asked for in the settings failed
@@ -115,7 +120,7 @@ func (a *app) checkUpdate(manual bool) {
 			switch {
 			case err != nil:
 				if manual {
-					u.checkErr = "检查失败：" + err.Error()
+					u.checkErr = "检查失败：" + netproxy.FormatReleaseError(err)
 				}
 			case r == nil:
 				u.checkedAt = time.Now()
@@ -133,9 +138,73 @@ func (a *app) checkUpdate(manual bool) {
 				if manual || r.Version != prev {
 					u.dismissed = false
 				}
+				a.autoDownloadUpdate()
 			}
 		})
 	}()
+}
+
+// autoDownloadUpdate starts downloading the found version behind the video
+// when the settings ask for it, so all that is left is 重启更新 (#1015). It
+// tries a version once: a failed download waits in the pill for a retry.
+func (a *app) autoDownloadUpdate() {
+	u := &a.upd
+	r := u.found
+	if !u.autoDownload || r == nil || r.install == nil || u.busy || u.ready || u.autoTried == r.Version {
+		return
+	}
+	u.autoTried = r.Version
+	a.downloadUpdate(true)
+}
+
+func (a *app) setReleaseSource(host string) {
+	netproxy.SetReleaseSource(host)
+	a.upd.source = netproxy.ReleaseSource()
+}
+
+func releaseSourceLabel(host string) string {
+	switch host {
+	case "":
+		return "自动"
+	case "github.com":
+		return "GitHub 直连"
+	}
+	return host
+}
+
+// installerName is the file a user on this system installs version from, ""
+// where a release has none.
+func installerName(goos, arch, version string) string {
+	switch {
+	case version == "":
+		return ""
+	case goos == "windows":
+		return "mydouyin-setup-" + version + "-" + arch + ".exe"
+	case goos == "darwin":
+		return "mydouyin-" + version + "-" + arch + ".dmg"
+	case goos == "linux" && arch == "amd64":
+		return "mydouyin_" + version + "_amd64.deb"
+	}
+	return ""
+}
+
+// manualUpdateButtons are the way out of a failed update: the download page,
+// and the installer's address at a mirror for a browser or a download tool.
+func (a *app) manualUpdateButtons(c *ui.Context) {
+	ui.Row(c.Key("manual-update")).Gap(8).AlignItems(ui.Center).Children(func() {
+		if ui.Button(c.Key("open-page"), tl("打开下载页")).Clicked() {
+			a.openInBrowser(netproxy.ReleasePage)
+		}
+		version := ""
+		if a.upd.found != nil {
+			version = a.upd.found.Version
+		}
+		name := installerName(runtime.GOOS, runtime.GOARCH, version)
+		if name != "" && ui.Button(c.Key("copy-link"), tl("复制镜像链接")).Clicked() {
+			writeClipboardText(netproxy.MirrorURL(name))
+			a.toast = "已复制安装包的镜像链接，可粘贴到浏览器下载"
+		}
+	})
 }
 
 func (a *app) openUpdateDialog() {
@@ -152,7 +221,11 @@ func percent(f float64) string { return fmt.Sprintf("%d%%", int(f*100)) }
 // installUpdate re-checks the update feed so clicking update always jumps
 // straight to the newest release instead of installing a stale cached version,
 // then downloads and stages it in place.
-func (a *app) installUpdate() {
+func (a *app) installUpdate() { a.downloadUpdate(false) }
+
+// downloadUpdate is installUpdate; silent is a download the app started by
+// itself, which leaves the relaunch to 重启更新 even with the dialog open.
+func (a *app) downloadUpdate(silent bool) {
 	u := &a.upd
 	r := u.found
 	if r == nil || u.busy {
@@ -168,7 +241,7 @@ func (a *app) installUpdate() {
 			if err != nil {
 				a.post(func() {
 					u.busy = false
-					u.err = "更新没装上：" + err.Error()
+					u.err = "更新没装上：" + netproxy.FormatReleaseError(err)
 				})
 				return
 			}
@@ -206,13 +279,13 @@ func (a *app) installUpdate() {
 		a.post(func() {
 			u.busy = false
 			if err != nil {
-				u.err = "更新没装上：" + err.Error()
+				u.err = "更新没装上：" + netproxy.FormatReleaseError(err)
 				return
 			}
 			u.found = r
 			u.checkedAt = time.Now()
 			u.ready = true
-			if u.dialogOpen { // waited for in the dialog
+			if u.dialogOpen && !silent { // waited for in the dialog
 				a.relaunchUpdated()
 				return
 			}
@@ -271,6 +344,8 @@ func (a *app) resumeLaunch(args []string) {
 		return
 	}
 }
+
+const sponsorURL = "https://afdian.com/a/margbug01"
 
 func (a *app) showUpdatePill() bool {
 	u := &a.upd
@@ -395,6 +470,7 @@ func (a *app) updateDialog(c *ui.Context) {
 			})
 		} else if u.err != "" {
 			ui.Text(c, tl(u.err)).FontSize(12).TextColor(pal.accent).MaxLines(3)
+			a.manualUpdateButtons(c)
 		}
 
 		ui.Row(c).Gap(8).Justify(ui.End).AlignItems(ui.Center).Margin(4, 0, 0, 0).Children(func() {
@@ -406,8 +482,15 @@ func (a *app) updateDialog(c *ui.Context) {
 				if histBtn.Clicked() {
 					a.openChangelog()
 				}
-				ui.Spacer(c)
 			}
+			sponsorBtn := ui.ButtonBase(c.Key("update-sponsor")).Height(32).PaddingX(10).Radius(8).Center().FocusRing(false).Label(tl("在爱发电赞助"))
+			sponsorBtn.Background(onOff(sponsorBtn.Hovered(), pal.hover, ui.Color{})).Children(func() {
+				ui.Text(c, tl("赞助")).FontSize(12.5).TextColor(pal.muted)
+			})
+			if sponsorBtn.Clicked() {
+				a.openInBrowser(sponsorURL)
+			}
+			ui.Spacer(c)
 			// The second button: put off, or sent behind the video while it downloads.
 			laterText := "稍后再说"
 			switch {

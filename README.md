@@ -28,13 +28,13 @@
 
 **简体中文** · [English](README.en.md)
 
-[![桌面端最新版](https://img.shields.io/github/v/release/margbug01/MyDouyin?style=flat-square&label=%E6%A1%8C%E9%9D%A2%E7%AB%AF&color=fe2c55)](https://github.com/margbug01/MyDouyin/releases/latest) [![移动端最新版 APK / IPA](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdl.imclawd.tech%2Fmydouyin%2Fmobile-latest.json&query=%24.version&label=Android%20%2F%20iOS&style=flat-square&color=3ddc84)](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest) [![iOS 未签名 IPA](https://img.shields.io/badge/iOS%2017%2B-%E6%9C%AA%E7%AD%BE%E5%90%8D%20IPA-111111?style=flat-square&logo=apple&logoColor=white)](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest) [![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white)](https://github.com/margbug01/MyDouyin/releases/latest) [![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square)](https://github.com/margbug01/MyDouyin/releases/latest) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
+[![桌面端最新版](https://img.shields.io/github/v/release/margbug01/MyDouyin?style=flat-square&label=%E6%A1%8C%E9%9D%A2%E7%AB%AF&color=fe2c55)](https://github.com/margbug01/MyDouyin/releases/latest) [![移动端最新版 APK / IPA](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fmydouyin.pages.dev%2Fmydouyin%2Fmobile-latest.json&query=%24.version&label=Android%20%2F%20iOS&style=flat-square&color=3ddc84)](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest) [![iOS 未签名 IPA](https://img.shields.io/badge/iOS%2017%2B-%E6%9C%AA%E7%AD%BE%E5%90%8D%20IPA-111111?style=flat-square&logo=apple&logoColor=white)](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest) [![macOS 13+ Apple Silicon | Intel](https://img.shields.io/badge/macOS%2013%2B-Apple%20Silicon%20%7C%20Intel-111111?style=flat-square&logo=apple&logoColor=white)](https://github.com/margbug01/MyDouyin/releases/latest) [![Windows 10/11 x64 | ARM64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64%20%7C%20ARM64-0078d4?style=flat-square)](https://github.com/margbug01/MyDouyin/releases/latest) ![Go + MyGo](https://img.shields.io/badge/Go-MyGo%20Native-00add8?style=flat-square&logo=go&logoColor=white) [![Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-2563eb?style=flat-square)](LICENSE)
 
-[![Docker 伴侣最新版](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdl.imclawd.tech%2Fmydouyin%2Fcompanion-latest.json&query=%24.version&label=Docker%20Companion&style=flat-square&color=2496ed)](docker-compose.yml) [![Docker Web 最新版](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fdl.imclawd.tech%2Fmydouyin%2Fupdate-linux-amd64.json&query=%24.version&label=Docker%20Web&style=flat-square&color=2496ed)](docker-compose.web.yml)
+[![Docker 伴侣最新版](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fmydouyin.pages.dev%2Fmydouyin%2Fcompanion-latest.json&query=%24.version&label=Docker%20Companion&style=flat-square&color=2496ed)](docker-compose.yml) [![Docker Web 最新版](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fmydouyin.pages.dev%2Fmydouyin%2Fupdate-linux-amd64.json&query=%24.version&label=Docker%20Web&style=flat-square&color=2496ed)](docker-compose.web.yml)
 
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mydouyin)
 
-**[下载桌面端](https://github.com/margbug01/MyDouyin/releases/latest)** · **[下载 Android APK / iOS IPA](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest)** · **[官网加速下载](https://mydouyin.pages.dev/#install)**<br>
+**[下载桌面端](https://github.com/margbug01/MyDouyin/releases/latest)** · **[下载 Android APK / iOS IPA](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest)** · **[官网加速下载](https://mydouyin.pages.dev/#install)** · **[爱发电赞助](https://afdian.com/a/margbug01)**<br>
 [端侧兼容矩阵](#端侧与平台兼容矩阵) · [模式目录与详细文档](#内置模式与插件导航目录) · [安装与部署](#快速下载与安装) · [全局特性](#全局能力与快捷键概览) · [性能实测](#性能与资源占用亮点) · [更新日志](CHANGELOG.md) · [路线图](ROADMAP.md)
 
 <br>
@@ -61,7 +61,7 @@ MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个
 | **Linux 桌面端** | `x86_64` 发行版包或源码编译（实验性） | MyGo（OpenGL）+ GStreamer（VA-API / NVDEC）+ WebKitGTK 4.1 | [Linux 源码构建](guides/global-and-shortcuts.md#五linux-从源码编译与运行实验性) |
 | **Android 手机与平板** | Android 6.0+（`arm64-v8a` / `armeabi-v7a` / `universal`） | 触屏沉浸式透明状态栏全屏播放、手势切台、独立触屏排版与定时关闭 | [Android 端指南](guides/android-tv-and-companion.md) |
 | **Android TV** | 标准版 Android 6.0+ 与独立老电视版 **Android 5.1（API 22+）** | 遥控器 D-pad 界面、四栏设置与平台显隐管理、飞鼠进度条、定时关闭与自更新 | [下载 APK](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest) · [Android TV 指南](guides/android-tv-and-companion.md) |
-| **iOS（侧载）** | iOS 17.0+（`arm64` 未签名 `.ipa`） | 原生 UIKit + AVFoundation 硬件解码、共享 Go 内核、支持 TrollStore / SideStore / AltStore / Sideloadly 侧载 | [下载 IPA](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest) |
+| **iOS / iPadOS（侧载）** | iOS / iPadOS 15.0+（`arm64` 未签名 `.ipa`） | 原生 UIKit + AVFoundation 硬件解码、共享 Go 内核、支持 TrollStore / SideStore / AltStore / Sideloadly 侧载 | [下载 IPA](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest) |
 | **Docker Web 浏览器客户端** | `linux/amd64` / `linux/arm64`（`mydouyin-web`） | 浏览器直接看片、读小说，多台设备共用登录与历史（`8080`） | [Web 部署指南](deploy/web.md) |
 | **无头 Linux / Docker 伴侣** | `linux/amd64` / `linux/arm64`（`mydouyin-companion`） | 零 GUI 静态 Go 服务 + 内置 JRE 21（TVBox T3 引擎）+ 独立鉴权暗色 WebUI（`43221`） | [伴侣与 Docker 指南](guides/android-tv-and-companion.md#四桌面客厅伴侣与无头-linux--docker-伴侣服务端) · [NAS 部署](deploy/README.md) |
 
@@ -85,15 +85,17 @@ MyDouyin 基于 Go 与 [MyGo](https://github.com/egoist/mygo) 构建，在一个
 | `⌘6` / `Ctrl+6` | **喜马拉雅（MyXimalaya）** | 有声书与播客、文稿抽屉、`nyx` 云端历史跨端续播、切去读小说时底部迷你条后台常驻播放、极速版收听时长解锁 | [番茄 / 喜马拉雅指南](guides/fanqie-ximalaya.md#喜马拉雅模式myximalaya) |
 | 按清单归组 | **插件市场 / 懂片帝（Dongpian）** | 纯 Go `moejs` TypeScript 插件运行时按需安装与更新；首批上线懂片帝插件，支持秒开切线与毫秒级全量弹幕 | [插件生态与懂片帝指南](guides/plugins.md) |
 | 按清单归组 | **小红书（MyXHS，插件）** | 小红书图文与视频笔记：推荐/频道信息流、搜索筛选、图文图集、视频多码率播放、扫码登录与 Cookie 导入 | [插件生态与懂片帝指南](guides/plugins.md#小红书-myxhs-插件) |
+| 按清单归组 | **知乎（MyZhihu，插件）** | 知乎热榜、问答多回答阅读、专栏长文、想法图集与知乎视频：免登录热榜、高清插图、MP4 播放、评论互动与扫码/Cookie 登录 | [插件生态与懂片帝指南](guides/plugins.md#知乎-myzhihu-插件) |
 
 ---
 
 ## 快速下载与安装
 
 > [!TIP]
-> **双端独立发布**：桌面端与移动端各自独立发版，安装与校验文件（`SHA256SUMS`）同步分发在 Cloudflare R2 国内加速源（`https://dl.imclawd.tech/mydouyin/`）、[官网下载页](https://mydouyin.pages.dev/#install) 与 GitHub Releases：
+> **双端独立发布**：桌面端与移动端各自独立发版，安装与校验文件（`SHA256SUMS`）同步分发在 GitHub Releases（`https://mydouyin.pages.dev/mydouyin/` 会跳转过去）、[官网下载页](https://mydouyin.pages.dev/#install) 与 GitHub Releases：
 > - **桌面端（macOS / Windows / Linux）与 Linux 伴侣**：前往 **[GitHub 桌面端最新版（`releases/latest`）](https://github.com/margbug01/MyDouyin/releases/latest)**
 > - **移动端（Android 手机 / 平板 / TV `.apk` 与 iOS `.ipa`）**：前往 **[GitHub 移动端最新版（`mobile-latest`）](https://github.com/margbug01/MyDouyin/releases/tag/mobile-latest)**
+> - **应用里更新一直失败**（桌面端 0.3.32、移动端 0.4.11 及更早，网络连不上 GitHub 时）：在 [官网下载页](https://mydouyin.pages.dev/#install) 选一条国内加速线路，下载后覆盖安装一次，设置和登录都会保留。之后的版本会自动换线路，也可以在设置的「更新线路」里自己选。
 
 ### 1. 桌面端（macOS / Windows / Linux）
 
@@ -106,7 +108,7 @@ xattr -dr com.apple.quarantine /Applications/MyDouyin.app
 - **Windows 10 / 11（自动识别 x64 / ARM64）**：下载 `mydouyin-setup-<版本>-amd64.exe` / `arm64.exe`，或在 PowerShell 一行安装：
 
 ```powershell
-irm https://dl.imclawd.tech/mydouyin/install.ps1 | iex
+irm https://mydouyin.pages.dev/mydouyin/install.ps1 | iex
 ```
 
   Windows 版无需 FFmpeg、yt-dlp 或 HEIF 扩展；播红果短剧缺少 HEVC 解码器时在播放页点 **一键安装** 即可获取微软官方免费 HEVC 扩展。
@@ -114,7 +116,7 @@ irm https://dl.imclawd.tech/mydouyin/install.ps1 | iex
 - **Linux（`x86_64`，实验性）**：下载 `.deb` / `.rpm` / `.tar.gz`，或一行安装（依赖 GTK3、WebKitGTK 4.1 与 GStreamer 插件）：
 
 ```sh
-curl -fsSL https://dl.imclawd.tech/mydouyin/install.sh | sh
+curl -fsSL https://mydouyin.pages.dev/mydouyin/install.sh | sh
 ```
 
   Linux 端使用番茄小说离线听书（系统 TTS）需自行安装 [Piper](https://github.com/rhasspy/piper) 及中文语音模型（`.onnx`）；系统托盘（常驻托盘、关闭 / 最小化缩到托盘、老板键）需安装 `libayatana-appindicator3`（或 `libappindicator3`），缺失时不影响主程序运行，但托盘功能不会生效（Wayland 会话下协议不上报最小化事件，「最小化窗口时缩到托盘」需使用 X11 / XWayland 或改用「关闭窗口时缩到托盘」）。
@@ -125,7 +127,7 @@ curl -fsSL https://dl.imclawd.tech/mydouyin/install.sh | sh
 
 - **Android 标准版（Android 6.0+）**：不确定架构直接装 `mydouyin-tv-<版本>-universal.apk`（确认位数可选更小的 `arm64-v8a` 64 位或 `armeabi-v7a` 32 位）。
 - **Android 5.1（API 22）老电视**：装独立包 `mydouyin-tv-api22-<版本>-<架构>.apk`（`dev.margbug.mydouyin.tv.legacy`）。
-- **iOS 未签名侧载版（iOS 17+）**：下载 `mydouyin-ios-<版本>-unsigned.ipa`，通过 TrollStore / SideStore / AltStore / Sideloadly 侧载安装。
+- **iOS / iPadOS 未签名侧载版（iOS / iPadOS 15.0+）**：下载 `mydouyin-ios-<版本>-unsigned.ipa`，通过 TrollStore（含 iOS 15.0–16.6.1 / iPadOS 16）、SideStore、AltStore 或 Sideloadly 侧载安装。
 - 完整选包、TCL / 雷鸟国行电视安装方法与伴侣配对步骤见 [Android 端与客厅伴侣指南](guides/android-tv-and-companion.md)。
 
 ### 3. Docker Web 浏览器客户端（NAS / Linux）
@@ -187,6 +189,16 @@ go test -short . ./internal/...
 - **macOS 跨平台发版打包**（`darwin/arm64`、`darwin/amd64`、`windows/amd64`、`windows/arm64`、`linux/amd64`）：`./scripts/build-release.sh`（默认仅保留最新 1 份 `build.noindex/release-*`）。
 - **发布至 Cloudflare R2 与 GitHub Releases**：`./scripts/publish-release.sh`（只发 R2 可加 `--r2-only`）。
 - **Windows 本地打包（PowerShell 7）**：`./scripts/build-windows.ps1`（支持 `-Arch amd64`、`-Arch arm64`、`-Arch all`）。
+
+---
+
+## 代码签名策略（Windows）
+
+- **致谢与证书来源**：Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)。
+- **签名范围**：官方发布的 Windows 桌面端可执行文件（`MyDouyin.exe`）及 NSIS 安装包（`mydouyin-setup-<版本>-amd64.exe`、`mydouyin-setup-<版本>-arm64.exe`）。
+- **构建与审批流程**：所有待签名 Windows 产物均在 GitHub 托管构建环境（GitHub-hosted runners）中通过 [`.github/workflows/windows-sign.yml`](.github/workflows/windows-sign.yml) 从本仓库公开源码直接编译生成，不接受本地构建产物上传；正式发布签名（`release-signing`）需由维护者审批后签发。
+- **团队角色**：作者、代码审阅与签名审批人（Member / Approver）均为仓库维护者 `@margbug01`。
+- **隐私声明**：MyDouyin 不包含任何遥测、统计或第三方数据上报，所有登录凭据、观看历史与设置仅保存在用户本机（可选的 WebDAV 或局域网伴侣同步均由用户自行配置）。
 
 ---
 

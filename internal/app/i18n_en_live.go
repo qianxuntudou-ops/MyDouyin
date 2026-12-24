@@ -52,7 +52,6 @@ var enTextLive = map[string]string{
 	"删除分组":                            "Delete group",
 	"确认删除":                            "Confirm delete",
 	"再点一次确认删除":                        "Click again to delete",
-	"#%d 音量 %d%%":                     "#%d volume %d%%",
 	"互动切到画面 %d":                       "Chat on pane %d",
 	"与主画面互换":                          "Swap with main pane",
 	"与 #1 主画面互换位置，不重新缓冲":              "Swap places with main pane #1, no rebuffering",
@@ -320,4 +319,8 @@ var enTextLive = map[string]string{
 	// MyLive Twitch 与 AI 字幕 (#797)
 	"Twitch 弹幕只能查看，暂不支持发送": "Twitch chat is read-only here; sending isn't supported",
 	"AI 实时字幕与翻译":           "AI real-time subtitles and translation",
+	// 全屏快速换台 (#1105)
+	"快速换台":    "Quick switch",
+	"%d 个直播中": "%d live",
+	"正在看":     "Watching",
 }

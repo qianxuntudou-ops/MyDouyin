@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/media"
 	"douyin/internal/yt"
 )
 
@@ -39,17 +40,17 @@ type splitState struct {
 	seeking       bool    // the side's progress bar is being dragged
 	seekAt        float32 // where along it, 0 to 1
 
-	menu       sideMenuKind // the side bar's open menu, one at a time (split_controls.go)
-	reveal     bool         // 选集 scrolls to the episode playing as it opens
-	volumeRect ui.Rect      // the side's volume slider as laid out last: one hover target with its button
-	volumeHeld bool         // the side's volume slider is being dragged
+	menu     sideMenuKind // the side bar's open menu, one at a time (split_controls.go)
+	winMenus barMenus     // the bar menus of its own window, popped out (#1296)
+	reveal   bool         // 选集 scrolls to the episode playing as it opens
 
-	detached  bool   // popped out into independent secondary window a.splitWin (#431)
-	winPinned bool   // always-on-top toggle for a.splitWin
-	winFS     bool   // secondary window fullscreen state when a.splitWin == nil (tests)
-	winBg     string // last background color applied to a.splitWin
-	toast     string // one-shot toast shown inside a.splitWin
-	badgeMenu bool   // main-window top-bar secondary-window badge popover open
+	detached  bool      // popped out into independent secondary window a.splitWin (#431)
+	winPinned bool      // always-on-top toggle for a.splitWin
+	winFS     bool      // secondary window fullscreen state when a.splitWin == nil (tests)
+	winBg     string    // last background color applied to a.splitWin
+	toast     string    // one-shot toast shown inside a.splitWin
+	indicator indicator // the side's volume just set, over its picture
+	badgeMenu bool      // main-window top-bar secondary-window badge popover open
 }
 
 // setSide puts m in the side pane. The side bar's menus and its seek drag
@@ -126,13 +127,14 @@ func (a *app) movable(m appMode) bool {
 }
 
 // sound is the gain and the mute m's player plays at: the volume and the
-// mute of the pane m shows in.
+// mute of the pane m shows in, silent under 全局静音 (#981) and over a
+// short video muted for itself (#980).
 func (a *app) sound(m appMode) (float64, bool) {
 	volume, muted := a.volume, a.muted
 	if a.split.on && m == a.split.side {
 		volume, muted = a.sideVolume(), a.split.sideMuted
 	}
-	if muted {
+	if muted || a.globalMute || m == a.mode && a.shownVideoMuted() {
 		return 0, true
 	}
 	return volume, false
@@ -149,7 +151,7 @@ func (a *app) sideVolume() float64 {
 // setSideVolume sets the side pane's sound, muted or at v from 0 to 1; the
 // main pane's stays as it is.
 func (a *app) setSideVolume(v float64, muted bool) {
-	a.split.sideVolume, a.split.sideVolumeSet, a.split.sideMuted = max(0, min(1, v)), true, muted
+	a.split.sideVolume, a.split.sideVolumeSet, a.split.sideMuted = max(0, min(a.maxVolume(), v)), true, muted
 	a.setVolume(a.volume, a.muted) // each player to the sound of its pane
 }
 
@@ -158,6 +160,9 @@ func (a *app) setSideVolume(v float64, muted bool) {
 // c.Size.
 func (a *app) roomSize(c *ui.Context) (float32, float32) {
 	w, h := c.Size()
+	bw, bh := a.browserChromeInset(c)
+	w = max(0, w-bw)
+	h = max(0, h-bh)
 	if !a.split.on || a.split.detached || a.split.zoomed {
 		return w, h
 	}
@@ -175,6 +180,9 @@ func (a *app) roomSize(c *ui.Context) (float32, float32) {
 // of the window, or all of it while the side is 全屏.
 func (a *app) sideRoom(c *ui.Context) (float32, float32) {
 	w, h := c.Size()
+	bw, bh := a.browserChromeInset(c)
+	w = max(0, w-bw)
+	h = max(0, h-bh)
 	if a.split.detached || a.split.zoomed {
 		return w, h
 	}
@@ -382,6 +390,9 @@ func (a *app) splitCloseMain() {
 	if a.mode == modeXimalaya && a.xmBgActive() {
 		a.xmSetPaused(true)
 	}
+	if a.mode == modeFanqie {
+		a.fqTTSStop()
+	}
 	a.switchMode(a.split.side)
 	a.splitClose()
 	if detached {
@@ -457,6 +468,9 @@ type sidePlay struct {
 	// turns them on; nil where they come by themselves.
 	dmFly  func(w, h float32, late time.Duration, pt dmPointer) ([]dmFlying, time.Duration)
 	dmLoad func()
+	// frames are the seek preview around a time, as the mode's own progress
+	// bar shows them (seekTip); nil where the mode has none.
+	frames func(at time.Duration) (*images, *media.Frames)
 }
 
 // sidePlayback reads the side mode's player; false while it has none.
@@ -510,6 +524,7 @@ func (a *app) playback(m appMode) (sidePlay, bool) {
 				return a.hgFly(hp, w, h, late, pt)
 			},
 			dmLoad: func() { a.hgEnsureDanmaku(hp) },
+			frames: func(time.Duration) (*images, *media.Frames) { return a.hg.img, hp.pb.Frames },
 		}, true
 	case modeBili:
 		if a.bili == nil {
@@ -546,6 +561,13 @@ func (a *app) playback(m appMode) (sidePlay, bool) {
 				return a.biliFly(bp, w, h, late, pt)
 			},
 			dmLoad: func() { a.biliEnsureDanmaku(bp) },
+			frames: func(time.Duration) (*images, *media.Frames) {
+				a.biliEnsureFrames(bp)
+				if bp.framesCID != bp.currentCID() {
+					return nil, nil
+				}
+				return a.bili.img, bp.frames
+			},
 		}, true
 	case modeYouTube:
 		if a.yt == nil || a.yt.player == nil {
@@ -565,6 +587,12 @@ func (a *app) playback(m appMode) (sidePlay, bool) {
 			seek:    func(t time.Duration) { yp.jump(max(0, t)); a.ytCheckpoint() },
 			tick:    func() { follow(yp.pl.vp); a.ytUpdatePlayback(yp, yp.at(), yp.duration()) },
 			quality: yt.QualityLabel(yp.curHeight, yp.curFPS), qualities: a.ytSideQualities(yp),
+			frames: func(time.Duration) (*images, *media.Frames) {
+				if yp.session == nil {
+					return nil, nil
+				}
+				return a.yt.img, yp.session.Frames
+			},
 		}, true
 	case modeRenren:
 		if a.rr == nil || a.rr.player == nil {
@@ -650,6 +678,9 @@ func (a *app) playback(m appMode) (sidePlay, bool) {
 				return a.pluginFly(p, pl, w, h, late, pt)
 			},
 			dmLoad: func() { a.pluginEnsureDanmakuFor(p, pl) },
+			frames: func(at time.Duration) (*images, *media.Frames) {
+				return a.pluginSeekPreviewFor(p, pl, at, pl.duration())
+			},
 		}
 		return sp, true
 	}
@@ -701,7 +732,7 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool, sideW float32) 
 	if detached {
 		surface.off = false
 	} else {
-		surface.off = a.settingsOpen || a.upd.dialogOpen || a.hubUI.open || a.picViewer.open || a.loginOpen ||
+		surface.off = a.settingsOpen || a.upd.dialogOpen || a.hubUI.open || a.bookmarkPick.open || a.picViewer.open || a.loginOpen ||
 			a.hgModalOpen() || a.biliModalOpen() || a.ytModalOpen() || a.rrModalOpen() || a.tvModalOpen() || a.fqModalOpen() || a.xmModalOpen() || a.pluginModalOpen() || a.liveAuthShowsWebView() ||
 			a.mode == modeYouTube && a.yt != nil && a.yt.verify != nil
 	}
@@ -820,7 +851,10 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool, sideW float32) 
 			stage = ui.ButtonBase(c.Key("split-side-stage")).Fill().Clip().FocusRing(false).Label(tl("副栏画面"))
 			if !picking {
 				stage.HandleInput(func(ev ui.InputEvent) bool {
-					if d, ok := wheelVolume(ev); ok {
+					if a.windowWheel(ev) {
+						return true
+					}
+					if d, ok := a.wheelVolume(ev); ok {
 						a.nudgeSideVolume(d)
 						return true
 					}
@@ -845,6 +879,7 @@ func (a *app) sidePane(c *ui.Context, sp sidePlay, playing bool, sideW float32) 
 							ui.Icon(c, iconPlay).Size(48, 48).TextColor(white).Opacity(0.85)
 						})
 					}
+					a.split.indicator.draw(c, 20)
 				default:
 					a.sideEmpty(c, sp, playing)
 				}

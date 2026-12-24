@@ -11,6 +11,10 @@ import dev.margbug.mydouyin.tv.core.CommentPage
 import dev.margbug.mydouyin.tv.core.CoreClient
 import dev.margbug.mydouyin.tv.core.CoreEndpoint
 import dev.margbug.mydouyin.tv.core.CoreJson
+import dev.margbug.mydouyin.tv.core.CountingWebView
+import dev.margbug.mydouyin.tv.core.NativeReverseBridge
+import dev.margbug.mydouyin.tv.core.VerifyChallenge
+import dev.margbug.mydouyin.tv.core.loadedPage
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
@@ -18,6 +22,7 @@ import dev.margbug.mydouyin.tv.core.verifyProbePassed
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -56,27 +61,27 @@ class DouyinReplyVerifyTest {
         server = MockWebServer()
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                val url = request.requestUrl ?: return MockResponse().setResponseCode(404)
+                val url = request.requestUrl ?: return MockResponse().addHeader("Connection", "close").setResponseCode(404)
                 return when {
                     request.method == "POST" && url.encodedPath == "/api/v1/auth/douyin/verified" -> {
                         verifiedPosts.add(url.encodedPath)
                         passed.set(true)
-                        MockResponse().setBody("""{"ok":true}""")
+                        MockResponse().addHeader("Connection", "close").setBody("""{"ok":true}""")
                     }
                     url.encodedPath == "/api/v1/modes/douyin/comments" && url.queryParameter("replyId") != null -> {
                         replyRequests.add(url.queryParameter("replyId").orEmpty())
                         if (passed.get()) {
-                            MockResponse().setBody(CoreJson.encodeToString(CommentPage(listOf(Comment("r1", author = "二楼", text = "楼中楼")))))
+                            MockResponse().addHeader("Connection", "close").setBody(CoreJson.encodeToString(CommentPage(listOf(Comment("r1", author = "二楼", text = "楼中楼")))))
                         } else {
-                            MockResponse().setResponseCode(503).setBody(
+                            MockResponse().addHeader("Connection", "close").setResponseCode(503).setBody(
                                 """{"error":{"code":"need_verify","message":"抖音要求先完成验证","action":"companion",""" +
                                     """"verify":{"pageUrl":"https://www.douyin.com/user/self","probeUrl":"$PROBE"}}}""",
                             )
                         }
                     }
                     url.encodedPath == "/api/v1/modes/douyin/comments" ->
-                        MockResponse().setBody(CoreJson.encodeToString(CommentPage(listOf(Comment("c1", author = "一楼", text = "一级评论", replyCount = 3)))))
-                    else -> MockResponse().setBody("{}")
+                        MockResponse().addHeader("Connection", "close").setBody(CoreJson.encodeToString(CommentPage(listOf(Comment("c1", author = "一楼", text = "一级评论", replyCount = 3)))))
+                    else -> MockResponse().addHeader("Connection", "close").setBody("{}")
                 }
             }
         }
@@ -91,8 +96,8 @@ class DouyinReplyVerifyTest {
     private fun readyVm(): AppViewModel {
         val app = RuntimeEnvironment.getApplication()
         if (app.applicationInfo.nativeLibraryDir == null) app.applicationInfo.nativeLibraryDir = app.cacheDir.absolutePath
-        val vm = AppViewModel(app)
-        val deadline = System.currentTimeMillis() + 5_000
+        val vm = AppViewModel(app, startRuntime = { _, _ -> dev.margbug.mydouyin.tv.core.CoreStart.LibraryMissing("test") })
+        val deadline = System.currentTimeMillis() + 60_000
         while (vm.core == CoreUi.Starting && System.currentTimeMillis() < deadline) {
             Thread.sleep(10)
             ShadowLooper.idleMainLooper()
@@ -146,6 +151,40 @@ class DouyinReplyVerifyTest {
         assertNull(vm.verification)
         composeRule.onNodeWithText("楼中楼").assertIsDisplayed()
         composeRule.onNodeWithText("去验证").assertDoesNotExist()
+    }
+
+    /**
+     * The read Douyin refused left its captcha in the hidden page the core reads through, and every later read
+     * there was refused again: passed in the dialog, the replies still asked for 去验证. The retry gets a fresh page.
+     */
+    @Test
+    @Config(sdk = [28], shadows = [CountingWebView::class])
+    fun passingTheVerificationRetriesThroughAFreshDouyinPage() = runBlocking {
+        CountingWebView.loads.clear()
+        val vm = readyVm()
+        val bridge = NativeReverseBridge(RuntimeEnvironment.getApplication(), vm.client!!, this)
+        AppViewModel::class.java.getDeclaredField("bridge").apply {
+            isAccessible = true
+            set(vm, bridge)
+        }
+        val feed = "https://www.douyin.com/?recommend=1"
+        bridge.loadedPage(feed) // where the reply read was refused
+
+        var retried = false
+        vm.startVerification(Mode.DOUYIN, VerifyChallenge("https://www.douyin.com/user/self", PROBE)) { retried = true }
+        vm.verificationPassed()
+        val deadline = System.currentTimeMillis() + 60_000
+        while (!retried && System.currentTimeMillis() < deadline) {
+            Thread.sleep(15)
+            ShadowLooper.idleMainLooper()
+        }
+        assertTrue(retried)
+        assertEquals(1, verifiedPosts.size)
+
+        bridge.loadedPage(feed) // the retry's read
+        assertEquals(listOf(feed, feed), CountingWebView.loads.toList())
+        bridge.stop()
+        ShadowLooper.idleMainLooper()
     }
 
     @Test

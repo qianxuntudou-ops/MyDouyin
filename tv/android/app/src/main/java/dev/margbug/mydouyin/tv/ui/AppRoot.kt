@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -41,6 +42,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -54,6 +59,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -63,6 +69,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,13 +77,17 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import coil3.compose.AsyncImage
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import dev.margbug.mydouyin.tv.R
 import dev.margbug.mydouyin.tv.core.ChannelKind
+import dev.margbug.mydouyin.tv.core.CoreEvent
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
+import dev.margbug.mydouyin.tv.core.SavedAccount
 import dev.margbug.mydouyin.tv.core.ToastLevel
 import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.player.LongPlayerScreen
@@ -103,7 +114,13 @@ import dev.margbug.mydouyin.tv.ui.phone.PhoneRemoteSheet
 import dev.margbug.mydouyin.tv.ui.phone.PhoneModeDeckSheet
 import dev.margbug.mydouyin.tv.ui.phone.PhoneSearchScreen
 import dev.margbug.mydouyin.tv.ui.phone.PhoneShell
+import dev.margbug.mydouyin.tv.ui.phone.PlatformLockPane
+import dev.margbug.mydouyin.tv.ui.phone.PlatformUnlockSheet
+import dev.margbug.mydouyin.tv.ui.phone.PhoneZhihuDetailScreen
+import dev.margbug.mydouyin.tv.ui.phone.PhoneZhihuScreen
 import dev.margbug.mydouyin.tv.ui.phone.TabletSidebarShell
+import dev.margbug.mydouyin.tv.ui.theme.Glyph
+import dev.margbug.mydouyin.tv.ui.theme.GlyphIcon
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.MyDouyinTvTheme
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
@@ -146,6 +163,7 @@ fun AppRoot(vm: AppViewModel, onExit: () -> Unit = vm::exitForSleep) {
                     is CoreUi.Crashed -> CoreProblem("内核上次启动时崩溃了", core.report, vm::startCore, log = true)
                     CoreUi.Ready -> ReadyRoot(vm)
                 }
+                vm.tvboxQr?.let { TvboxQrOverlay(it, Modifier.align(Alignment.Center)) }
                 val overDock = compactTouch && vm.remote is RemoteState.Browse && !(vm.immersiveBrowseChrome && vm.page == Page.FEED)
                 ToastHost(
                     vm.toast,
@@ -158,6 +176,7 @@ fun AppRoot(vm: AppViewModel, onExit: () -> Unit = vm::exitForSleep) {
                         seconds = (sleep as? SleepTimerState.Exiting)?.seconds,
                         onContinue = vm::dismissSleepExpired,
                         onExit = onExit,
+                        reading = vm.remote is RemoteState.Reader,
                     )
                 }
             }
@@ -210,13 +229,14 @@ private fun ReadyRoot(vm: AppViewModel) {
         withFrameNanos { }
         runCatching { railFocus.requestFocus() }
         vm.focusEffects.collect { effect ->
+            // Read before the frames below: the card named here takes the focus in them and clears it.
+            val keepSpecific = vm.restoreFocusKey != null && vm.restoreFocusKey != FOCUS_FIRST
             // The target layer may be composing in this very frame.
             withFrameNanos { }
             withFrameNanos { }
             when (effect) {
                 Effect.FocusRail -> runCatching { railFocus.requestFocus() }
                 Effect.FocusContent -> {
-                    val keepSpecific = vm.restoreFocusKey != null && vm.restoreFocusKey != FOCUS_FIRST
                     if (!keepSpecific && runCatching { contentFocus.requestFocus() }.getOrDefault(false) && vm.restoreFocusKey == FOCUS_FIRST) {
                         vm.restoreFocusKey = null
                     }
@@ -227,12 +247,15 @@ private fun ReadyRoot(vm: AppViewModel) {
     }
 
     val webLoginOpen = vm.webLogin != null
+    val comicReaderOpen = vm.comicReader != null
+    val comicSourcesOpen = vm.comicSources.open
+    val pluginSettingsOpen = vm.pluginSettings.open
     val browseVisible = base is RemoteState.Browse || base is RemoteState.ModePicker
     val sheetHost = remember { PhoneSheetHost() }
     if (browseVisible) {
         holder.SaveableStateProvider("browse") {
             CompositionLocalProvider(LocalPhoneSheetHost provides sheetHost) {
-                BrowseLayout(vm, railFocus, contentFocus, blocked = remote !is RemoteState.Browse || sleepExpired || webLoginOpen)
+                BrowseLayout(vm, railFocus, contentFocus, blocked = remote !is RemoteState.Browse || sleepExpired || webLoginOpen || comicReaderOpen || comicSourcesOpen || pluginSettingsOpen)
             }
         }
         // Sheets opened from the tab screens, above the phone dock.
@@ -240,13 +263,20 @@ private fun ReadyRoot(vm: AppViewModel) {
         if (!isTv && sheet != null) sheet()
     }
     if (remote is RemoteState.ModePicker) ModePickerOverlay(vm)
-    val pageBlocked = remote is RemoteState.Modal || sleepExpired || webLoginOpen
+    val pageBlocked = remote is RemoteState.Modal || sleepExpired || webLoginOpen || comicReaderOpen || comicSourcesOpen || pluginSettingsOpen
     // Swiping a page back reveals the tabs under it when it is the only page on the stack.
     val browseUnderlay: @Composable () -> Unit = {
         holder.SaveableStateProvider("browse") { BrowseLayout(vm, railFocus, contentFocus, blocked = true) }
     }
     if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") {
-        SwipeBackPage(vm, enabled = !pageBlocked, underlay = browseUnderlay) { DetailScreen(vm, blocked = pageBlocked) }
+        SwipeBackPage(vm, enabled = !pageBlocked, underlay = browseUnderlay) {
+            val detailUi = vm.detail
+            if (!isTv && detailUi != null && vm.isFeedLayoutMode(detailUi.card.source)) {
+                PhoneZhihuDetailScreen(vm, detailUi, blocked = pageBlocked)
+            } else {
+                DetailScreen(vm, blocked = pageBlocked)
+            }
+        }
     }
     if (base == RemoteState.CreatorSheet) holder.SaveableStateProvider("creator") {
         SwipeBackPage(vm, enabled = !pageBlocked, underlay = browseUnderlay) { CreatorScreen(vm, blocked = pageBlocked) }
@@ -263,6 +293,15 @@ private fun ReadyRoot(vm: AppViewModel) {
     if (base is RemoteState.Reader) SwipeBackPage(vm, !pageBlocked, browseUnderlay, edgeWidth = 28.dp, underlayMaxDepth = 0) {
         ReaderScreen(vm, base)
     }
+    if (comicReaderOpen) {
+        ComicReaderScreen(vm)
+    }
+    if (comicSourcesOpen) {
+        ComicSourcesSheet(vm)
+    }
+    if (pluginSettingsOpen) {
+        PluginSettingsSheet(vm)
+    }
     if (remote is RemoteState.Modal) {
         when (remote.kind) {
             ModalKind.PHONE_REMOTE -> if (isTv) PhoneRemoteModal(vm) else PhoneRemoteSheet(vm)
@@ -271,8 +310,10 @@ private fun ReadyRoot(vm: AppViewModel) {
             ModalKind.SLEEP_TIMER -> SleepTimerModal(vm)
             ModalKind.CONTEXT_MENU -> ContextMenuModal(vm, remote.returnTo)
             ModalKind.DYNAMIC_POST -> DynamicPostModal(vm)
+            ModalKind.COLLECT_FOLDERS -> CollectFoldersModal(vm)
         }
     }
+    PlatformUnlockSheet(vm)
     WebLoginDialog(vm)
     VerifyDialog(vm)
     DiagnosticsDialog(vm)
@@ -359,10 +400,17 @@ private fun BrowseLayout(vm: AppViewModel, railFocus: FocusRequester, contentFoc
 @Composable
 private fun ContentPane(vm: AppViewModel) {
     val feedHolder = rememberSaveableStateHolder()
+    if (vm.page == Page.FEED && vm.platformLocks.isLocked(vm.mode)) {
+        return if (LocalIsTv.current) StatusMessage("${vm.modeInfo().label} 加了密码锁，请切回手机或平板界面解锁") else PlatformLockPane(vm)
+    }
     // Phones and tablets never fall back to the TV panes.
     if (!LocalIsTv.current) when (vm.page) {
         Page.FEED -> return feedHolder.SaveableStateProvider("${vm.mode.id}/${vm.channelId}") {
-            PhoneBrowseScreen(vm, embeddedShortFeed = { mode, cards -> EmbeddedPhoneShortFeed(vm, mode, cards) })
+            if (vm.isFeedLayoutMode(vm.mode)) {
+                PhoneZhihuScreen(vm)
+            } else {
+                PhoneBrowseScreen(vm, embeddedShortFeed = { mode, cards -> EmbeddedPhoneShortFeed(vm, mode, cards) })
+            }
         }
         Page.SEARCH -> return PhoneSearchScreen(vm)
         Page.HISTORY -> return PhoneLibraryScreen(vm)
@@ -695,8 +743,18 @@ internal fun OverlayFrame(
     }
 }
 
+/**
+ * On TV, focus lands on [initialFocus] when it is given and on 关闭 otherwise, again whenever [focusKey]
+ * changes, so a list that loads late or loses its focused row still hands the remote a place to be.
+ */
 @Composable
-private fun ModalFrame(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
+private fun ModalFrame(
+    title: String,
+    onClose: () -> Unit,
+    initialFocus: FocusRequester? = null,
+    focusKey: Any? = Unit,
+    content: @Composable () -> Unit,
+) {
     val close = remember { FocusRequester() }
     val isTv = LocalIsTv.current
     OverlayFrame(TvColors.scrim, onClose) {
@@ -714,40 +772,150 @@ private fun ModalFrame(title: String, onClose: () -> Unit, content: @Composable 
             PillButton("关闭", onClose, Modifier.focusRequester(close))
         }
     }
-    if (isTv) LaunchedEffect(Unit) {
-        repeat(3) {
-            withFrameNanos { }
-            if (runCatching { close.requestFocus() }.getOrDefault(false)) return@LaunchedEffect
+    if (isTv) LaunchedEffect(focusKey) {
+        for (target in listOfNotNull(initialFocus, close)) {
+            if (focusSoon(target)) return@LaunchedEffect
         }
     }
 }
 
+/** Focuses [target] within the next few frames, once it is laid out; false when it never is. */
+private suspend fun focusSoon(target: FocusRequester): Boolean {
+    repeat(3) {
+        withFrameNanos { }
+        if (runCatching { target.requestFocus() }.getOrDefault(false)) return true
+    }
+    return false
+}
+
+/** The TV's accounts of a mode (#758, #1074): OK on one switches to it, 移除 asks first, 添加新账号 signs another in. */
 @Composable
 private fun AccountModal(vm: AppViewModel) {
     val mode = vm.accountMode
-    val isTv = LocalIsTv.current
-    ModalFrame(vm.modeInfo(mode).label, vm::closeModal) {
-        val saved = vm.savedAccounts
+    val saved = vm.savedAccounts
+    val activeRow = remember { FocusRequester() }
+    // The account whose 移除 waits for 确认移除.
+    var confirming by remember(mode) { mutableStateOf<String?>(null) }
+    ModalFrame(
+        vm.modeInfo(mode).label,
+        vm::closeModal,
+        initialFocus = activeRow.takeIf { saved.any { it.active } },
+        focusKey = saved,
+    ) {
         if (saved.isEmpty()) {
             val account = vm.auth.modes[mode.id]?.account.orEmpty()
             Text(account.ifBlank { "已登录" }, color = TvColors.text)
             PillButton("退出登录", { vm.logout(mode) })
             return@ModalFrame
         }
-        // Several logins kept (#758): one tap switches, 移除 forgets one, 添加账号 signs another in.
-        Text("点账号即可切换，切换后重新加载推荐与媒体库", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
-        saved.forEach { a ->
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                PillButton(
-                    listOf(a.name, a.handle).filter { it.isNotBlank() }.distinct().joinToString(" · "),
-                    { if (!a.active) vm.switchAccount(mode, a) },
-                    selected = a.active,
-                    leading = if (a.active) "✓" else null,
-                )
-                PillButton("移除", { vm.removeAccount(mode, a) })
+        Text("按 OK 切换账号，切换后重新加载推荐与媒体库", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            saved.forEach { a ->
+                key(a.id) {
+                    TvAccountRow(
+                        a,
+                        avatar = vm.imageUrl(a.avatar, mode),
+                        confirming = confirming == a.id,
+                        rowFocus = if (a.active) activeRow else null,
+                        onSwitch = {
+                            confirming = null
+                            if (!a.active) vm.switchAccount(mode, a)
+                        },
+                        onRemove = { confirming = a.id },
+                        onConfirm = {
+                            confirming = null
+                            vm.removeAccount(mode, a)
+                        },
+                        onCancel = { confirming = null },
+                    )
+                }
             }
         }
-        PillButton("添加账号", { vm.addAccount(mode, preferWeb = !isTv) }, leading = "+")
+        PillButton("添加新账号", { vm.addAccount(mode, preferWeb = false) }, leading = Glyph.Plus)
+    }
+}
+
+/**
+ * One saved login: avatar, name and 使用中 on a row OK switches to, then 移除. 移除 turns into 确认移除 and
+ * 取消 with focus on 取消, so an OK pressed twice by accident keeps the account.
+ */
+@Composable
+private fun TvAccountRow(
+    a: SavedAccount,
+    avatar: String,
+    confirming: Boolean,
+    rowFocus: FocusRequester?,
+    onSwitch: () -> Unit,
+    onRemove: () -> Unit,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val accent = LocalAccent.current
+    val remove = remember { FocusRequester() }
+    val cancel = remember { FocusRequester() }
+    var asked by remember { mutableStateOf(false) }
+    LaunchedEffect(confirming) {
+        if (confirming) {
+            asked = true
+            focusSoon(cancel)
+        } else if (asked) {
+            asked = false
+            focusSoon(remove)
+        }
+    }
+    var focused by remember { mutableStateOf(false) }
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        TvSurface(
+            onClick = onSwitch,
+            modifier = Modifier.weight(1f).then(if (rowFocus != null) Modifier.focusRequester(rowFocus) else Modifier),
+            shape = RoundedCornerShape(16.dp),
+            container = if (a.active) accent.copy(alpha = 0.22f) else TvColors.surface,
+            focusedContainer = TvColors.focusPillFill,
+            onFocus = { focused = it },
+            focusScale = 1.02f,
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AccountAvatar(a.name, avatar)
+                val ink = if (focused) TvColors.focusPillText else TvColors.text
+                Column(Modifier.weight(1f)) {
+                    Text(a.name, style = MaterialTheme.typography.titleSmall, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (a.handle.isNotBlank() && a.handle != a.name) {
+                        Text(a.handle, style = MaterialTheme.typography.bodySmall, color = if (focused) ink else TvColors.textDim, maxLines = 1)
+                    }
+                }
+                if (a.active) Row(verticalAlignment = Alignment.CenterVertically) {
+                    GlyphIcon(Glyph.Check, if (focused) ink else accent, Modifier.padding(end = 4.dp), size = 16.dp)
+                    Text("使用中", style = MaterialTheme.typography.labelMedium, color = if (focused) ink else accent)
+                }
+            }
+        }
+        if (confirming) {
+            PillButton("确认移除", onConfirm)
+            PillButton("取消", onCancel, Modifier.focusRequester(cancel))
+        } else {
+            PillButton("移除", onRemove, Modifier.focusRequester(remove))
+        }
+    }
+}
+
+@Composable
+private fun AccountAvatar(name: String, url: String) {
+    val loader = LocalImageLoader.current
+    Box(
+        Modifier.size(44.dp).clip(CircleShape).background(LocalAccent.current.copy(alpha = 0.24f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(name.trim().take(1).ifEmpty { "?" }, style = MaterialTheme.typography.titleSmall, color = TvColors.text)
+        if (url.isNotBlank() && loader != null) {
+            AsyncImage(url, contentDescription = null, imageLoader = loader, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+        }
     }
 }
 
@@ -811,7 +979,7 @@ internal fun PhoneRemoteContent(url: String, loginLabel: String?, notify: (Strin
                 if (loginLabel != null) {
                     Text("$loginLabel 暂不支持直接扫码，可用以下两种方式登录：", style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
                     listOf(
-                        "手机扫码打开遥控页 → 切到「导入登录」→ 选择「$loginLabel」粘贴 Cookie",
+                        "手机扫码打开遥控页 › 切到「导入登录」› 选择「$loginLabel」粘贴 Cookie",
                         "或在左侧「桌面伴侣」一键同步电脑上已登录的账号",
                     ).forEach {
                         Text("· $it", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
@@ -968,6 +1136,31 @@ private fun LoginModal(vm: AppViewModel) {
     }
 }
 
+/**
+ * A netdisk code over the player that waits for it. It takes no focus: the request goes on by itself
+ * once scanned, and 返回 still gives the player up.
+ */
+@Composable
+internal fun TvboxQrOverlay(qr: CoreEvent.TvboxQr, modifier: Modifier) {
+    val isTv = LocalIsTv.current
+    Column(
+        modifier.widthIn(max = 380.dp).padding(24.dp).background(Color(0xF02A2A30), RoundedCornerShape(20.dp)).padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text(stringResource(R.string.tvbox_qr_title), style = MaterialTheme.typography.titleLarge, color = Color.White)
+        QrCode(qr.image, 220.dp)
+        Text(
+            qr.message.ifEmpty { stringResource(R.string.tvbox_qr_scan) },
+            style = MaterialTheme.typography.bodyMedium, color = Color.White, textAlign = TextAlign.Center,
+        )
+        Text(
+            stringResource(if (isTv) R.string.tvbox_qr_hint_tv else R.string.tvbox_qr_hint_phone),
+            style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.7f), textAlign = TextAlign.Center,
+        )
+    }
+}
+
 @Composable
 internal fun ToastHost(toast: ToastUi?, modifier: Modifier, bottomExtra: Dp = 0.dp) {
     val isTv = LocalIsTv.current
@@ -999,16 +1192,18 @@ internal fun ToastHost(toast: ToastUi?, modifier: Modifier, bottomExtra: Dp = 0.
 
 @Composable
 fun ErrorPane(vm: AppViewModel, error: dev.margbug.mydouyin.tv.core.ErrorDetail, autoFocus: Boolean = false, retry: () -> Unit) {
+    // At least 240dp: a long message, as a shelled T3 source's on a phone, grows the pane instead of being cut off (#1058).
+    val pane = Modifier.fillMaxWidth().heightIn(min = 240.dp)
     if (error.code == NEED_SOURCE) {
         StatusMessage(
-            error.message.ifEmpty { "还没有添加片源" }, Modifier.fillMaxWidth().height(240.dp),
+            error.message.ifEmpty { "还没有添加片源" }, pane,
             "去片源管理", vm::openSources, autoFocus, secondLabel = "用手机添加", onSecond = vm::openPhoneRemote,
         )
         return
     }
     if (error.code == NEED_LOCAL_T3) {
         StatusMessage(
-            error.message + "\n" + LOCAL_T3_OFFER, Modifier.fillMaxWidth().height(240.dp),
+            error.message + "\n" + LOCAL_T3_OFFER, pane,
             "本机解析 T3", { vm.enableLocalT3(retry) }, autoFocus,
             secondLabel = "连接桌面伴侣", onSecond = { vm.showPage(Page.COMPANION) },
         )
@@ -1029,5 +1224,5 @@ fun ErrorPane(vm: AppViewModel, error: dev.margbug.mydouyin.tv.core.ErrorDetail,
         dev.margbug.mydouyin.tv.core.ErrorAction.COMPANION -> "连接桌面伴侣" to { vm.showPage(Page.COMPANION) }
         else -> "重试" to retry
     }
-    StatusMessage(error.message.ifEmpty { "加载失败" }, Modifier.fillMaxWidth().height(240.dp), label, action, autoFocus)
+    StatusMessage(error.message.ifEmpty { "加载失败" }, pane, label, action, autoFocus)
 }

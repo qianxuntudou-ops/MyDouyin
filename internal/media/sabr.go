@@ -39,9 +39,10 @@ const (
 	sabrLiveGrace  = 60 * time.Second
 )
 
-// ErrSABRLiveUnsupported: the MPEG-TS bridge (Windows) cuts a VOD on its sidx
-// timeline, which a broadcast does not have.
-var ErrSABRLiveUnsupported = errors.New("media: SABR live streams need the fMP4 bridge")
+// ErrSABRLiveUnsupported: the muxed fMP4 bridge (AV1 on Windows) cuts a VOD
+// on its sidx timeline, which a broadcast does not have. The MPEG-TS bridge
+// remuxes a broadcast segment by segment (serveLiveTSSegment).
+var ErrSABRLiveUnsupported = errors.New("media: SABR live streams need the fMP4 or MPEG-TS bridge")
 
 // SABRTrack describes one elementary YouTube SABR stream (video or audio).
 type SABRTrack struct {
@@ -66,6 +67,10 @@ type SABRReloadResult struct {
 	StreamingURL    string
 	UstreamerConfig []byte
 	PoToken         []byte
+	// ClientNameID and ClientVersion are the client the new URL was given
+	// to, whose PoToken above is then the only one to send; 0 keeps both.
+	ClientNameID  int
+	ClientVersion string
 }
 
 // SABRSource configures a YouTube SABR VOD stream bridged over the local
@@ -471,7 +476,7 @@ func newSABRPlan(ctx, life context.Context, client *http.Client, src *SABRSource
 	av1 := strings.HasPrefix(strings.ToLower(src.Video.Codecs), "av01")
 	useTS := src.ForceMPEGTS || (runtime.GOOS == "windows" && !av1 && !src.ForceMuxedFMP4)
 	muxed := !useTS && (src.ForceMuxedFMP4 || runtime.GOOS == "windows")
-	if src.Live && (useTS || muxed) {
+	if src.Live && muxed {
 		return nil, ErrSABRLiveUnsupported
 	}
 	vState := newSABRTrackState(src.Video)
@@ -545,6 +550,12 @@ func newSABRPlan(ctx, life context.Context, client *http.Client, src *SABRSource
 		}
 		if len(p.video.liveRun(1)) == 0 {
 			return nil, errors.New("media: SABR live bootstrap returned no media segment")
+		}
+		if useTS {
+			if err := p.parseLiveTrackMetas(); err != nil {
+				return nil, err
+			}
+			return p, nil // stream.m3u8 is the open TS playlist itself
 		}
 		p.masterM3U8 = buildSABRFMP4MasterPlaylist(p.video, p.audio)
 		return p, nil
@@ -690,8 +701,28 @@ func (p *sabrPlan) followLive(ctx context.Context) {
 	}
 }
 
+// parseLiveTrackMetas reads the tracks' sample layout from the init a
+// broadcast's segments carry, for the MPEG-TS bridge to remux them.
+func (p *sabrPlan) parseLiveTrackMetas() error {
+	for _, ts := range []*sabrTrackState{p.video, p.audio} {
+		if ts == nil {
+			continue
+		}
+		p.progMu.Lock()
+		init := ts.initData
+		p.progMu.Unlock()
+		meta, err := ParseInitTrack(init)
+		if err != nil {
+			return fmt.Errorf("media: SABR live init (itag=%d): %w", ts.track.Itag, err)
+		}
+		ts.meta = meta
+	}
+	return nil
+}
+
 // buildSABRLivePlaylist lists a live track's newest segments, with no end:
-// the player reloads it and finds the segments followLive added since.
+// the player reloads it and finds the segments followLive added since. With
+// initURI "" they are the MPEG-TS bridge's, segments of both tracks.
 func buildSABRLivePlaylist(ts *sabrTrackState, initURI, segPrefix string) string {
 	ts.mu.Lock()
 	run := ts.liveRunLocked(sabrLiveWindow)
@@ -711,16 +742,24 @@ func buildSABRLivePlaylist(ts *sabrTrackState, initURI, segPrefix string) string
 	for _, d := range durs {
 		maxMs = max(maxMs, d)
 	}
+	ext := ".m4s"
 	var b strings.Builder
-	b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n")
+	if initURI == "" {
+		ext = ".ts"
+		b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n")
+	} else {
+		b.WriteString("#EXTM3U\n#EXT-X-VERSION:7\n")
+	}
 	fmt.Fprintf(&b, "#EXT-X-TARGETDURATION:%d\n", (maxMs+999)/1000)
 	if len(run) > 0 {
 		fmt.Fprintf(&b, "#EXT-X-MEDIA-SEQUENCE:%d\n", run[0])
 	}
-	b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
-	fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", initURI)
+	if initURI != "" {
+		b.WriteString("#EXT-X-INDEPENDENT-SEGMENTS\n")
+		fmt.Fprintf(&b, "#EXT-X-MAP:URI=%q\n", initURI)
+	}
 	for i, n := range run {
-		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%s%d.m4s\n", float64(durs[i])/1000, segPrefix, n)
+		fmt.Fprintf(&b, "#EXTINF:%.3f,\n%s%d%s\n", float64(durs[i])/1000, segPrefix, n, ext)
 	}
 	return b.String()
 }
@@ -1036,7 +1075,11 @@ func (p *sabrPlan) executeSABRRequestLocked(ctx context.Context, playerTimeMs in
 			if parsed.redirectURL != "" {
 				p.applyRedirectLocked(ctx, parsed.redirectURL)
 			}
-			if parsed.backoffMs > 0 {
+			// An ad announced with the init segments alone is what holds the video
+			// back: the next request declines it, at once as below (#1169). With
+			// media the backoff only paces the requests.
+			heldForAd := newAd && !slices.ContainsFunc(parsed.segments, func(s sabrSegment) bool { return !s.header.isInit })
+			if parsed.backoffMs > 0 && !heldForAd {
 				p.nextBackoffUntil = time.Now().Add(min(time.Duration(parsed.backoffMs)*time.Millisecond, 5*time.Second))
 			}
 			return parsed, nil
@@ -1179,6 +1222,10 @@ func (p *sabrPlan) applyReloadLocked(r SABRReloadResult) {
 	if len(r.UstreamerConfig) > 0 {
 		p.ustreamerCfg = append([]byte(nil), r.UstreamerConfig...)
 	}
+	if r.ClientNameID > 0 {
+		p.src.ClientNameID, p.src.ClientVersion = r.ClientNameID, r.ClientVersion
+		p.poToken = nil
+	}
 	if len(r.PoToken) > 0 {
 		p.poToken = append([]byte(nil), r.PoToken...)
 	}
@@ -1317,6 +1364,10 @@ func (ts *sabrTrackState) segIndexAtMs(ms int64) int {
 
 func (p *sabrPlan) serve(ctx context.Context, w http.ResponseWriter, r *http.Request, leaf string) {
 	switch {
+	case p.src.Live && p.useTS && leaf == "stream.m3u8":
+		serveM3U8(w, r, buildSABRLivePlaylist(p.video, "", "seg_"))
+	case p.src.Live && p.useTS && strings.HasPrefix(leaf, "seg_") && strings.HasSuffix(leaf, ".ts"):
+		p.serveLiveTSSegment(ctx, w, r, strings.TrimSuffix(strings.TrimPrefix(leaf, "seg_"), ".ts"))
 	case leaf == "stream.m3u8":
 		serveM3U8(w, r, p.masterM3U8)
 	case p.src.Live && leaf == "video.m3u8":
@@ -1466,6 +1517,43 @@ func (p *sabrPlan) serveTSSegment(ctx context.Context, w http.ResponseWriter, r 
 	w.Header().Set("Content-Type", "video/mp2t")
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, fmt.Sprintf("seg_%d.ts", segIdx), time.Time{}, bytes.NewReader(tsBytes))
+}
+
+// serveLiveTSSegment remuxes a broadcast's segment numStr, the video's and
+// the audio's of the same number, into one MPEG-TS segment.
+func (p *sabrPlan) serveLiveTSSegment(ctx context.Context, w http.ResponseWriter, r *http.Request, numStr string) {
+	segNum, err := strconv.Atoi(numStr)
+	if err != nil || segNum < 1 {
+		http.NotFound(w, r)
+		return
+	}
+	samples := func(ts *sabrTrackState) ([]fMP4Sample, error) {
+		data, err := p.liveSegment(ctx, ts, segNum)
+		if err != nil {
+			return nil, err
+		}
+		return ParseMoofSegment(data, ts.meta)
+	}
+	vSamples, err := samples(p.video)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	var aMeta *InitTrackMeta
+	var aSamples []fMP4Sample
+	if p.audio != nil && p.audio.meta != nil {
+		if aSamples, err = samples(p.audio); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		aMeta = p.audio.meta
+	}
+	tsBytes, err := muxDASHSegmentToTS(p.video.meta, vSamples, aMeta, aSamples)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	serveBytes(w, r, "video/mp2t", tsBytes)
 }
 
 func (p *sabrPlan) loadAudioSamplesForWindow(ctx context.Context, winStart, winEnd float64, isFirst, isLast bool) ([]fMP4Sample, error) {

@@ -117,10 +117,13 @@ func (a *app) hgDock(c *ui.Context, h *hgApp, winH float32) {
 		{key: "track", icon: iconDrama, label: "追剧", root: hgRootTrack},
 	}
 
-	dock, look := a.dockFrame(c, "hg-dock", winH, len(items)+2, 1) // 历史, 下载列表 and their divider
+	dock, look := a.dockFrame(c, "hg-dock", winH, len(items)+3, 1) // 历史, 本地收藏, 下载列表 and their divider
 	dock.Children(func() {
-		if dockRow(c, "hg-dock:hist", iconHistory, "历史", a.hubUI.open, pal.strong, look, "") {
+		if dockRow(c, "hg-dock:hist", iconHistory, "历史", a.hubUI.open && a.hubUI.mode != hubPanelBookmarks, pal.strong, look, "") {
 			a.openHubHistory()
+		}
+		if dockRow(c, "hg-dock:local-fav", iconStar, "本地收藏", a.hubUI.open && a.hubUI.mode == hubPanelBookmarks, pal.strong, look, "") {
+			a.openHubBookmarks()
 		}
 		if dockRow(c, "hg-dock:downloads", iconDownload, "下载列表", a.dl.open, pal.strong, look, "") { // #315
 			a.dl.open = true
@@ -196,7 +199,7 @@ func (a *app) hgSearchList(c *ui.Context) {
 		return
 	}
 	q := strings.TrimSpace(a.query)
-	left, width := a.searchField(c)
+	left, width, top := a.searchDropdownPosition(c, ui.Element{})
 
 	if q != "" {
 		var words []string
@@ -206,7 +209,7 @@ func (a *app) hgSearchList(c *ui.Context) {
 		if len(words) == 0 && a.hub == nil {
 			return
 		}
-		ui.Column(c.Key("hg-sug-list")).Absolute().Top(52).Left(left).Width(width).Padding(8, 6).Radius(12).
+		ui.Column(c.Key("hg-sug-list")).Absolute().Top(top).Left(left).Width(width).Padding(8, 6).Radius(12).
 			Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
 			for _, w := range words {
 				row := ui.Row(c.Key("sug:" + w)).Height(34).PaddingX(10).Gap(10).Radius(8).AlignItems(ui.Center).Cursor(ui.CursorPointer).Label(tl(w))
@@ -244,7 +247,7 @@ func (a *app) hgSearchList(c *ui.Context) {
 		return
 	}
 
-	ui.Column(c.Key("hg-hot-list")).Absolute().Top(52).Left(left).Width(width).Padding(10, 8).Gap(6).Radius(12).
+	ui.Column(c.Key("hg-hot-list")).Absolute().Top(top).Left(left).Width(width).Padding(10, 8).Gap(6).Radius(12).
 		Background(pal.popover).Border(1, pal.popoverBd).Shadow(0, 10, 30, -6, pal.cardShadow).ZIndex(60).Children(func() {
 		a.hubRecentRows(c, history, func(w string) {
 			a.query = w
@@ -446,6 +449,7 @@ func (a *app) hgDiscoverView(c *ui.Context, h *hgApp) {
 	}, func() {
 		a.hgLoadDiscover(h.discChannel, len(l.items) == 0)
 	})
+	a.hgPrefetchDiscover(h, h.discChannel)
 }
 
 func (a *app) hgRankView(c *ui.Context, h *hgApp) {
@@ -547,7 +551,7 @@ func (a *app) hgRankRow(c *ui.Context, h *hgApp, idx int, it hg.RankItem) {
 			} else {
 				ui.Box(c).Size(54, 72).Radius(8).Clip().Background(pal.well).Children(func() {
 					if bmp := h.img.getSized(it.CoverURL, thumbEdge); bmp != nil {
-						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 					}
 				})
 			}
@@ -722,13 +726,67 @@ type hgTrackCache struct {
 	watch, reservations hgTrackVersion
 	favs                [4][]hgTrackEntry
 	recent              [3][]hgTrackEntry
+	watchedSummary      string
 	favGroups           [4][]hgSeasonGroup[hgTrackEntry]
 	recentGroups        [3][]hgSeasonGroup[hgTrackEntry]
 	favHasFanqie        bool
 	favSourceCounts     [3]int
 	resv                [3][]hgReservation
+	upcoming            []hgParsedSeason // reservations still to come, for 已追剧 (#978)
 	resvGroups          [3][]hgSeasonGroup[hgReservation]
 	unread              int
+}
+
+// hgWatchedSummary counts finished dramas/seasons and their total episodes
+// in the visible history, including shows the user never followed (#1277).
+func hgWatchedSummary(done []hgTrackEntry) (dramas, episodes int) {
+	seen := make(map[string]struct{}, len(done))
+	for _, e := range done {
+		if e.SeriesID != "" {
+			if _, dup := seen[e.SeriesID]; dup {
+				continue
+			}
+			seen[e.SeriesID] = struct{}{}
+		}
+		dramas++
+		if n := max(e.EpisodeCount, e.EpisodeIndex); n > 0 {
+			episodes += n
+		}
+	}
+	return dramas, episodes
+}
+
+// hgEnrichRecentEntries fills missing metadata (EpisodeCount when 0, AlbumID,
+// Title, CoverURL, ContentType, and update drama info) on 最近观看 rows from
+// 我的追剧, update snapshots, and detail cache so a drama whose cloud history
+// row omitted episode_cnt or album_id evaluates hgSeriesDone and multi-season
+// grouping consistently with 我的追剧 (#1277).
+func hgEnrichRecentEntries(seen, allFavs []hgTrackEntry, updates map[string]hgTrackSnapshot, details map[string]*hgDetailCacheEntry) {
+	favByID := make(map[string]hgTrackEntry, len(allFavs))
+	for _, f := range allFavs {
+		if f.SeriesID != "" {
+			favByID[f.SeriesID] = f
+		}
+	}
+	for i := range seen {
+		e := &seen[i]
+		if fav, ok := favByID[e.SeriesID]; ok {
+			e.fill(fav.series())
+		}
+		if s, ok := updates[e.SeriesID]; ok {
+			e.drama = s.Drama
+			e.EpisodeCount = max(e.EpisodeCount, s.LatestEpisodes)
+		}
+		if d := details[e.SeriesID]; d != nil {
+			e.fill(d.series)
+			e.EpisodeCount = max(e.EpisodeCount, d.series.EpisodeCount, len(d.episodes))
+		}
+	}
+}
+
+func hgWatchedSummaryText(done []hgTrackEntry) string {
+	dramas, episodes := hgWatchedSummary(done)
+	return fmt.Sprintf("已看完：%d 部，共 %d 集", dramas, episodes)
 }
 
 // hgSplitPills draws the available filters with their counts.
@@ -761,11 +819,17 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 		fqSignedIn:     fqSignedIn,
 	}
 	if !cache.initialized || cache.watch != watch {
-		allFavs := hgMergedFavoritesWithFanqie(h, fqFavs)
+		seen := hgMergedHistory(h)
+		allFavs := hgFavoritesFromHistory(h, fqFavs, seen)
 		for i, e := range allFavs {
 			s := h.updates.byID[e.SeriesID]
 			allFavs[i].EpisodeCount = max(e.EpisodeCount, s.LatestEpisodes)
 			allFavs[i].update = s.badge()
+			allFavs[i].drama = s.Drama
+			if d := h.detailCache[e.SeriesID]; d != nil {
+				allFavs[i].fill(d.series)
+				allFavs[i].EpisodeCount = max(allFavs[i].EpisodeCount, d.series.EpisodeCount, len(d.episodes))
+			}
 		}
 		var counts [3]int
 		counts[hgFavSourceAll] = len(allFavs)
@@ -783,23 +847,13 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 			h.trackSourceFilter = hgFavSourceAll
 			watch.fqSourceFilter = hgFavSourceAll
 		}
-		filteredFavs := hgFilterFavoritesBySource(allFavs, h.trackSourceFilter)
-		watched := hgSplitWatched(filteredFavs)
-		copy(cache.favs[:], watched[:])
-		var updated []hgTrackEntry
-		for _, e := range filteredFavs {
-			if e.update != "" {
-				updated = append(updated, e)
-			}
-		}
-		cache.favs[hgTrackUpdated] = updated
-		for i, entries := range cache.favs {
-			cache.favGroups[i] = hgGroupTrackEntries(entries)
-		}
-		cache.recent = hgSplitWatched(hgMergedHistory(h))
-		for i, entries := range cache.recent {
-			cache.recentGroups[i] = hgGroupTrackEntries(entries)
-		}
+		cache.favs, cache.favGroups = hgSplitTrack(hgFilterFavoritesBySource(allFavs, h.trackSourceFilter))
+		cache.favGroups[0] = hgOrderTrackUnwatchedFirst(cache.favGroups[0])
+		hgEnrichRecentEntries(seen, allFavs, h.updates.byID, h.detailCache)
+		recent, recentGroups := hgSplitTrack(seen)
+		cache.watchedSummary = hgWatchedSummaryText(recent[2])
+		copy(cache.recent[:], recent[:])
+		copy(cache.recentGroups[:], recentGroups[:])
 		cache.watch = watch
 	}
 	reservations := hgTrackVersion{local: h.resRev, cloud: auth.resRev, account: auth.gen, signedIn: auth.signedIn}
@@ -812,6 +866,7 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 		if h.res != nil {
 			cache.unread = h.res.UnreadOnlineCount()
 		}
+		cache.upcoming = hgUpcomingSeasons(cache.resv[0])
 		cache.reservations = reservations
 	}
 	cache.initialized = true
@@ -854,10 +909,11 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 			h.resWaterfallList = ui.ListState{}
 		}
 		hgSignedIn := au.api != nil && au.signedIn
+		ui.Spacer(c)
+		a.hgBackupButtons(c, h)
 		if !hgSignedIn && !fqSignedIn {
 			return
 		}
-		ui.Spacer(c)
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			busy := (hgSignedIn && (au.histLoading || au.favLoading || au.resvLoading)) || fqSyncing
 			fqErr := ""
@@ -908,7 +964,15 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 				h.trackWaterfallList = ui.ListState{}
 			}
 		}
-		ui.Spacer(c)
+		if favTotal > 0 || len(recent) > 0 {
+			ui.Row(c.Key("hg-watch-summary")).Gap(4).AlignItems(ui.Center).Grow(1).Shrink(1).MinWidth(0).
+				Tooltip(tl("按最近观看统计，包含未追剧的作品，每季单独计数")).Children(func() {
+				ui.Text(c, tl("观看记录")).FontSize(12).TextColor(pal.muted).SingleLine()
+				ui.Text(c, tl(cache.watchedSummary)).FontSize(12.5).TextColor(pal.muted).SingleLine().Shrink(1).MinWidth(0)
+			})
+		} else {
+			ui.Spacer(c)
+		}
 		if tab == 0 && favTotal > 0 {
 			if ui.Button(c.Key("hg-track-check"), tl(onOff(h.updates.busy, "检查中…", "检查更新"))).Disabled(h.updates.busy).Clicked() {
 				a.hgUpdateTick(c, true)
@@ -990,12 +1054,8 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 			}
 		}
 		actions := func() {
-			if ui.Button(c.Key("track-watch:"+s.ID), tl(onOff(e.EpisodeIndex > 0, "继续观看", "查看剧集"))).Clicked() {
-				if e.EpisodeIndex > 0 {
-					a.hgOpenPlayer(s, nil, 0)
-				} else {
-					a.hgOpenDetail(s)
-				}
+			if st := h.trackStatus(g); ui.Button(c.Key("track-watch:"+s.ID), tl(st.label())).Clicked() {
+				a.hgTrackOpen(st, g)
 			}
 			switch {
 			case tab == 0:
@@ -1025,6 +1085,9 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 }
 
 func (a *app) hgOpenTrackCard(tab int, e hgTrackEntry) {
+	if tab == 0 {
+		e = e.resumeEntry()
+	}
 	if tab == 0 && e.EpisodeIndex > 0 {
 		a.hgOpenPlayer(e.series(), nil, 0)
 		return
@@ -1040,11 +1103,15 @@ func (a *app) hgListCard(c *ui.Context, h *hgApp, key string, s hg.Series, title
 			title = hgFirstNonEmpty(title, "未命名剧集")
 			openBtn := ui.ButtonBase(c.Key(key + "-open:" + s.ID)).Row().Grow(1).Shrink(1).MinWidth(0).Gap(14).
 				AlignItems(ui.Center).Justify(ui.Start).FocusRing(false).Label(tl(title)).Disabled(!openable)
-			a.coverMenu(openBtn, h.img, s.CoverURL, platformHongguo, title, s.ID)
+			var openInTab func(bool)
+			if a.browser.on && openable && s.ID != "" {
+				openInTab = func(bg bool) { a.browserOpenHGSeriesTab(s, bg) }
+			}
+			a.browserCardWithCoverMenu(openBtn, h.img, s.CoverURL, platformHongguo, title, s.ID, openInTab)
 			openBtn.Children(func() {
 				ui.Box(c).Size(56, 76).Radius(8).Clip().Background(pal.well).Children(func() {
 					if bmp := h.img.getSized(s.CoverURL, thumbEdge); bmp != nil {
-						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+						ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 					}
 				})
 				ui.Column(c).Gap(6).Grow(1).Shrink(1).MinWidth(0).Children(func() {
@@ -1056,7 +1123,7 @@ func (a *app) hgListCard(c *ui.Context, h *hgApp, key string, s hg.Series, title
 					}
 				})
 			})
-			if openable && openBtn.Clicked() {
+			if openable && openBtn.Clicked() && !a.browserHandleCardClick(openBtn, openInTab) {
 				open()
 			}
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(actions)
@@ -1135,6 +1202,7 @@ func (a *app) hgInfoDrawerBody(c *ui.Context, h *hgApp, hp *hgPlayer) {
 		if len(s.Actors) > 0 {
 			ui.Text(c, tl("主演："+strings.Join(s.Actors, "、"))).FontSize(12.5).TextColor(pal.muted)
 		}
+		a.hgInfoAuthorSection(c, h, hp)
 		a.hgInfoRelatedSection(c, h, hp)
 	})
 }
@@ -1193,7 +1261,7 @@ func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 			Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
 			ui.Box(c).Size(172, 230).Radius(12).Clip().Background(pal.well).Children(func() {
 				if bmp := h.img.getSized(s.CoverURL, coverEdge); bmp != nil {
-					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+					ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 				}
 			})
 
@@ -1227,6 +1295,9 @@ func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 						hgSoftTag(c, tag)
 					}
 				})
+
+				// Clickable author pill -> expandable 同作者其他剧集 (#1268)
+				a.hgDetailAuthorPill(c, h, p)
 
 				// Clickable actor pills -> hgPagePerson
 				if len(s.Actors) > 0 {
@@ -1451,6 +1522,9 @@ func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 			}
 		})
 
+		// Same-author dramas (lazily loaded only when expanded, #1268)
+		a.hgDetailAuthorSection(c, h, p)
+
 		// Related works: source novel -> adaptations & parallel same-genre comics (#423)
 		a.hgDetailRelatedSection(c, h, p)
 
@@ -1525,8 +1599,10 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 		return row
 	}
 	a.registerBackToTopList(&l.list)
+	footBuilt := false
 	ui.List(c.Key("hg-grid:"+key), &l.list, totalRows, func(row int) {
 		if row == nCardRows {
+			footBuilt = true
 			// Load by the foot's distance from the window, not by rows: a
 			// Discover page is ~6 cards, less than a row, and its pages come
 			// one after another, so counting rows chained a dozen (#904).
@@ -1535,8 +1611,11 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 			if l.footRows != nCardRows {
 				l.footRows = nCardRows
 				c.Invalidate() // decide once the new rows are laid out
-			} else if near && l.hasMore && !l.loading && l.err.Kind == hg.ErrKindNone && onMore != nil {
-				onMore()
+			} else {
+				l.full = !near
+				if near && (l.hasMore || len(l.ahead) > 0) && !l.loading && l.err.Kind == hg.ErrKindNone && onMore != nil {
+					onMore()
+				}
 			}
 			foot.Padding(16, 24, 32, 24).AlignItems(ui.Center).Children(func() {
 				if l.err.Kind != hg.ErrKindNone {
@@ -1570,6 +1649,12 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 			}
 		})
 	}).Grow(1).Padding(4, 0, 0, 0)
+	if !footBuilt && nCardRows > 0 {
+		l.full = true // the foot lies past the rows the list built
+	}
+	if l.full && l.screenful == 0 && l.loaded && !l.loading {
+		l.screenful = len(l.items)
+	}
 }
 
 // showsGrid tells whether the page on screen is a poster grid or waterfall,
@@ -1590,14 +1675,18 @@ func (h *hgApp) showsGrid() bool {
 func (a *app) hgSeriesCard(c *ui.Context, h *hgApp, s hg.Series) ui.Element {
 	dense := a.hgDenseGrid
 	b := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Justify(ui.Start).Gap(onOff(dense, float32(5), 7)).FocusRing(false).Label(tl(s.Title))
-	a.coverMenu(b, h.img, s.CoverURL, platformHongguo, s.Title, s.ID)
+	var openInTab func(bool)
+	if a.browser.on && s.ID != "" {
+		openInTab = func(bg bool) { a.browserOpenHGSeriesTab(s, bg) }
+	}
+	a.browserCardWithCoverMenu(b, h.img, s.CoverURL, platformHongguo, s.Title, s.ID, openInTab)
 	played := false
 	b.Children(func() {
 		cover := ui.Box(c).AspectRatio(3.0/4.0).Radius(10).Clip().Background(pal.well).
 			Border(1, onOff(b.Hovered(), pal.cardHoverBd, pal.cardBorder))
 		cover.Children(func() {
 			if bmp := h.img.getSized(s.CoverURL, coverEdge); bmp != nil {
-				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFade)
+				ui.Image(c, bmp).Absolute().Top(0).Left(0).Right(0).Bottom(0).Fit(ui.Cover).Transition(coverFadeFor(bmp))
 			}
 			if b.Hovered() {
 				ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(ui.RGBA(255, 255, 255, 0.06))
@@ -1650,7 +1739,7 @@ func (a *app) hgSeriesCard(c *ui.Context, h *hgApp, s hg.Series) ui.Element {
 			ui.Text(c, tl(sub)).FontSize(11.5).TextColor(pal.faint).SingleLine()
 		}
 	})
-	if b.Clicked() && !played {
+	if b.Clicked() && !played && !a.browserHandleCardClick(b, openInTab) {
 		a.hgOpenDetail(s)
 	}
 	return b

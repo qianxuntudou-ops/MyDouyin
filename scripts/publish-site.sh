@@ -50,9 +50,23 @@ PY
   fi
 fi
 
+# Serve the install scripts of the latest release from the site. Releases up to
+# v0.3.32 have the suspended dl.imclawd.tech baked in.
+mkdir -p "$stage/mydouyin"
+for f in install.ps1 install.sh install-companion.sh; do
+  curl -fsSL --connect-timeout 10 --max-time 60 "https://github.com/margbug01/MyDouyin/releases/latest/download/$f" |
+    sed "s#https://dl\.imclawd\.tech/mydouyin#$site_url/mydouyin#g" > "$stage/mydouyin/$f"
+  [[ -s "$stage/mydouyin/$f" ]] || die "could not fetch $f from the latest release"
+done
+
 printf 'Deploying site %s (v%s, was v%s) to Pages project %s\n' "$site_url" "$version" "$old" "$project"
 wrangler pages deploy "$stage" --project-name "$project" --branch main --commit-dirty=true
 
-live=$(curl -fsS -H 'Cache-Control: no-cache' "$site_url/?v=$version" | sed -n 's/.*"softwareVersion": "\([0-9.]*\)".*/\1/p' | head -n 1 || true)
+# Cloudflare may serve the page before this one for some seconds.
+for try in {1..12}; do
+  live=$(curl -fsS -H 'Cache-Control: no-cache' "$site_url/?v=$version&try=$try" | sed -n 's/.*"softwareVersion": "\([0-9.]*\)".*/\1/p' | head -n 1 || true)
+  if [[ $live == "$version" || $try -eq 12 ]]; then break; fi
+  sleep 5
+done
 [[ $live == "$version" ]] || die "site still reports v${live:-?} after deploy"
 printf 'Site live at %s (v%s)\n' "$site_url" "$live"

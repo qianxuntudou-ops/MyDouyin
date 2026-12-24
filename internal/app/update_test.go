@@ -6,10 +6,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"douyin/internal/netproxy"
 )
 
 // A newer version shows as a compact pill in the top-right bar (never over the
@@ -366,5 +369,53 @@ func TestUpdateRecheckSupersedesReadyAndDialogRefresh(t *testing.T) {
 	}
 	if !tt.HasText("发现新版本 v0.3.12") || !tt.HasText("更新并重启") {
 		t.Fatalf("dialog did not switch to 0.3.12: %q", tt.Texts())
+	}
+}
+
+func TestUpdateDialogSponsorOpensAfdian(t *testing.T) {
+	var opened string
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, openExternalURL: func(url string) error { opened = url; return nil }})
+	a.upd.found = &release{Version: "9.9.9", Notes: "- 修复"}
+	a.upd.dialogOpen = true
+	tt := newTester(a)
+	tt.Frame()
+	if err := tt.Click(tl("在爱发电赞助")); err != nil {
+		t.Fatalf("%v: %q", err, tt.Texts())
+	}
+	tt.Frame()
+	if opened != sponsorURL {
+		t.Fatalf("opened %q", opened)
+	}
+	if !a.upd.dialogOpen {
+		t.Fatal("sponsoring should not close the update dialog")
+	}
+}
+
+func TestUpdateFormatsMirrorUnreachableErrorConcisely(t *testing.T) {
+	t.Parallel()
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
+	tt := newTester(a)
+	pump := func(what string) {
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: nothing came back", what)
+		}
+		tt.Frame()
+	}
+
+	mirrorErr := &netproxy.MirrorError{
+		Name: "update-darwin-arm64.json",
+		Attempts: []netproxy.MirrorAttempt{
+			{Mirror: "mydouyin.pages.dev", Err: errors.New("dial tcp [::1]:443: connect: connection refused")},
+			{Mirror: "github.com", Err: errors.New("dial tcp [::1]:443: connect: connection refused")},
+		},
+	}
+	a.upd.check = func(context.Context) (*release, error) { return nil, mirrorErr }
+	a.checkUpdate(true)
+	pump("manual check mirror error")
+	if !strings.Contains(a.upd.checkErr, "检查失败：所有更新源均不可达") || strings.Contains(a.upd.checkErr, "[::1]:443") {
+		t.Fatalf("checkErr = %q, want concise mirror error", a.upd.checkErr)
 	}
 }

@@ -183,7 +183,7 @@ func (a *app) pluginWebAccountChanged(p *pluginApp, info plugin.AuthInfo) {
 		fresh.authChecked = true
 		if top := p.top(); info.SignedIn && top != nil && top.kind == pluginPageSearch {
 			fresh.searchQuery = top.query
-			fresh.push(&pluginPage{kind: pluginPageSearch, title: top.query, query: top.query, search: newPluginCardList()})
+			fresh.push(&pluginPage{kind: pluginPageSearch, title: top.title, query: top.query, list: top.list, search: newPluginCardList()})
 		}
 		if a.activePlugin() == fresh {
 			a.pluginEnsureLoadedFor(fresh)
@@ -265,7 +265,7 @@ func (a *app) pluginWebDialog(c *ui.Context, p *pluginApp) {
 			return
 		}
 		if win.view == nil {
-			view, err := a.win.NewWebView(mygo.WebViewOptions{URL: p.manifest.Network.LoginURL, Page: mygo.PageOptions{Untrusted: true, Session: p.webSession, ZoomFactor: min(1, max(0.4, float64(w)/1100))}})
+			view, err := newWebView(a.win, mygo.WebViewOptions{URL: p.manifest.Network.LoginURL, Page: mygo.PageOptions{Untrusted: true, Session: p.webSession, ZoomFactor: min(1, max(0.4, float64(w)/1100))}})
 			if err != nil {
 				a.toast = tl("无法打开登录页")
 				open = false

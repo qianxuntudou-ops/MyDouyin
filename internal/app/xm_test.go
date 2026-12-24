@@ -633,11 +633,15 @@ func newXMTestApp(t *testing.T, svc *fakeXMService) (*app, *ui.Tester, *fakeXMSe
 		newXMService: func(xm.Config) xm.Service { return svc },
 		openXMAudio:  tracker.open,
 	})
+	stubOfflineServices(a)
 	a.openHubLog()
 	tt := newTester(a)
 	tt.Frame()
 	t.Cleanup(func() {
 		a.xmClose()
+		a.biliClose()
+		a.fqClose()
+		stopSettingsSave(a)
 		if a.hub != nil {
 			_ = a.hub.Flush()
 		}
@@ -647,7 +651,7 @@ func newXMTestApp(t *testing.T, svc *fakeXMService) (*app, *ui.Tester, *fakeXMSe
 
 func waitXM(t *testing.T, a *app, tt *ui.Tester, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(giveUp)
 	for time.Now().Before(deadline) {
 		drainPost(t, a)
 		tt.Frame()

@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -28,9 +27,12 @@ const (
 	// ytWebOriginURL is where the hidden page is, for BotGuard: a page of
 	// another origin gets YouTube's GenerateIT answering an empty
 	// integrityToken (#191). LoadHTML serves the page locally at this origin.
-	ytWebOriginURL    = "https://www.youtube.com/robots.txt"
-	ytWebPageHTML     = "<!doctype html><title>YouTube</title>"
-	ytWebIdleInYT     = 15 * time.Minute
+	ytWebOriginURL = "https://www.youtube.com/robots.txt"
+	ytWebPageHTML  = "<!doctype html><title>YouTube</title>"
+	// Making the page again takes 1.1 to 1.3 s with its scripts cached
+	// (macOS, 2026-12-24), partly while the watch page loads: kept from one
+	// video to the next, not while one plays or the lists are read.
+	ytWebIdleInYT     = 2 * time.Minute
 	ytWebIdleAway     = 15 * time.Second
 	ytJSCacheMaxFiles = 4
 	ytSigningCacheTTL = 24 * time.Hour
@@ -235,7 +237,7 @@ var newYTSigningView = func(win *mygo.Window, pageOpts mygo.PageOptions) (*ytSig
 	if win == nil {
 		return nil, errors.New("窗口还没打开")
 	}
-	v, err := win.NewWebView(mygo.WebViewOptions{Page: pageOpts})
+	v, err := newWebView(win, mygo.WebViewOptions{Page: pageOpts})
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +247,18 @@ var newYTSigningView = func(win *mygo.Window, pageOpts mygo.PageOptions) (*ytSig
 }
 
 func (w *ytWeb) inYouTube() bool {
-	return w.a != nil && (w.a.mode == modeYouTube || (w.a.split.on && w.a.split.side == modeYouTube))
+	if w.a == nil {
+		return false
+	}
+	if w.a.split.on && w.a.split.side == modeYouTube {
+		return true
+	}
+	if w.a.browser.on {
+		if tab := w.a.browserActiveTab(); tab != nil && tab.kind == browserTabNew {
+			return false
+		}
+	}
+	return w.a.mode == modeYouTube
 }
 
 func (w *ytWeb) idleTimeout() time.Duration {
@@ -274,7 +287,7 @@ func (w *ytWeb) expire(gen int) {
 	if gen != w.idleGen || w.v == nil {
 		return
 	}
-	if w.busy > 0 || (w.inYouTube() && w.a.yt != nil && w.a.yt.player != nil) {
+	if w.busy > 0 {
 		w.touch()
 		return
 	}
@@ -290,7 +303,7 @@ func (w *ytWeb) destroy() {
 }
 
 func (w *ytWeb) warmIdle() bool {
-	return w.v != nil && !w.closed && w.busy == 0 && !(w.inYouTube() && w.a != nil && w.a.yt != nil && w.a.yt.player != nil)
+	return w.v != nil && !w.closed && w.busy == 0
 }
 
 func (w *ytWeb) use() func() {
@@ -373,6 +386,10 @@ func (w *ytWeb) ensurePage(ctx context.Context) (ytSigningPage, error) {
 func (w *ytWeb) PrepareSABR(ctx context.Context, svc yt.Service, ws *yt.WatchSession) (solvedURL string, poToken []byte, err error) {
 	if ws == nil || ws.ServerABRURL == "" {
 		return "", nil, errors.New("缺少 SABR 流地址")
+	}
+	if ws.TVClient {
+		solvedURL, err = w.solveURL(ctx, svc, ws)
+		return solvedURL, nil, err
 	}
 	defer w.use()()
 
@@ -525,8 +542,7 @@ func (a *app) ytPrewarm() {
 		return
 	}
 	svc := a.yt.svc
-	a.ytWeb.a = a
-	a.ytWeb.open() // here on the UI thread, as a WebView must be
+	// Prewarm calls ensurePage on the UI thread after the frame.
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -612,6 +628,27 @@ func (w *ytWeb) Prewarm(ctx context.Context, svc yt.Service) error {
 		return signErr
 	}
 	return attErr
+}
+
+// solveURL is ws's SABR URL with its n solved, all the TV client's stream needs.
+func (w *ytWeb) solveURL(ctx context.Context, svc yt.Service, ws *yt.WatchSession) (string, error) {
+	u, err := url.Parse(ws.ServerABRURL)
+	if err != nil {
+		return "", errors.New("无效的 SABR 流地址")
+	}
+	q := u.Query()
+	if n := q.Get("n"); n != "" {
+		if ws.PlayerJSURL == "" {
+			return "", errors.New("缺少播放器签名脚本")
+		}
+		solved, err := w.SolveN(ctx, svc, ws.PlayerJSURL, n)
+		if err != nil {
+			return "", err
+		}
+		q.Set("n", solved)
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
 }
 
 // SolveN deciphers a SABR URL n-parameter using the cached player_es6 base.js
@@ -837,57 +874,6 @@ func decodeWebSafeB64(s string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(s)
 }
 
-// ytReSigner matches the player's URL builder, X=function(a,b,c){...a=new g.Y(a,!0);a.set("alr","yes")...}.
-// Obfuscated players replace its strings with string-table lookups keyed by
-// e=g.B[k]%m, which each caller seeds with g.B[k]=v right before the call.
-var (
-	ytReSigner     = regexp.MustCompile(`(?:^|[;,\n])([A-Za-z0-9_$]+)=function\(a,b(?:=[^,(){}]*)?,c(?:=[^,(){}]*)?\)\{([^{}]{0,200}?)\ba=new g\.[A-Za-z0-9_$]+\(a,!0\);`)
-	ytReSignerSlot = regexp.MustCompile(`^var [A-Za-z0-9_$]+=([A-Za-z0-9_$.]+\[\d+\])%\d+;`)
-)
-
-type ytPlayerSigner struct {
-	name  string
-	setup string // statement that seeds the obfuscation key before each call; empty for plain players
-}
-
-func findYTPlayerSigner(code string) (ytPlayerSigner, error) {
-	m := ytReSigner.FindStringSubmatch(code)
-	if m == nil {
-		return ytPlayerSigner{}, errors.New("未在 base.js 中定位到签名函数")
-	}
-	s := ytPlayerSigner{name: m[1]}
-	slot := ytReSignerSlot.FindStringSubmatch(m[2])
-	if slot == nil {
-		return s, nil
-	}
-	call := regexp.MustCompile(`(` + regexp.QuoteMeta(slot[1]) + `=\d+;)[A-Za-z0-9_$]+=` + regexp.QuoteMeta(s.name) + `\(`)
-	c := call.FindStringSubmatch(code)
-	if c == nil {
-		return ytPlayerSigner{}, fmt.Errorf("未在 base.js 中找到签名函数 %s 的密钥 %s", s.name, slot[1])
-	}
-	s.setup = c[1]
-	return s, nil
-}
-
-func unwrapYTPlayerIIFE(code string) (string, error) {
-	i := strings.Index(code, "(function(")
-	if i < 0 {
-		return "", errors.New("player IIFE not found")
-	}
-	open := strings.IndexByte(code[i:], '{')
-	if open < 0 {
-		return "", errors.New("player IIFE open brace not found")
-	}
-	open += i
-	end := strings.LastIndex(code, "})(")
-	if end <= open {
-		return "", errors.New("player IIFE close not found")
-	}
-	body := strings.TrimSpace(code[open+1 : end])
-	body = strings.TrimPrefix(body, "var window=this;")
-	return body, nil
-}
-
 // loadSigner compiles base.js at jsURL into the n-parameter solver unless loaded.
 func (w *ytWeb) loadSigner(ctx context.Context, p ytSigningPage, svc yt.Service, jsURL string) error {
 	w.opMu.Lock()
@@ -900,11 +886,11 @@ func (w *ytWeb) loadSigner(ctx context.Context, p ytSigningPage, svc yt.Service,
 	if err != nil {
 		return fmt.Errorf("下载播放器脚本失败：%w", err)
 	}
-	signer, err := findYTPlayerSigner(code)
+	signer, err := yt.FindPlayerSigner(code)
 	if err != nil {
 		return err
 	}
-	body, err := unwrapYTPlayerIIFE(code)
+	body, err := yt.UnwrapPlayerIIFE(code)
 	if err != nil {
 		return err
 	}
@@ -913,7 +899,7 @@ func (w *ytWeb) loadSigner(ctx context.Context, p ytSigningPage, svc yt.Service,
 		Body   string `json:"body"`
 		Signer string `json:"signer"`
 		Setup  string `json:"setup"`
-	}{Body: body, Signer: signer.name, Setup: signer.setup})
+	}{Body: body, Signer: signer.Name, Setup: signer.Setup})
 
 	jsLoad := fmt.Sprintf(`return JSON.stringify((() => {
 		const args = %s;

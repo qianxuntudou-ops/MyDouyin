@@ -3,7 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
-	"math"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -48,6 +48,9 @@ func (a *app) refreshFollowLive() {
 			if g.at == started { // logout may have reset it while the request was in flight
 				g.busy = false
 				a.followLive = rooms
+				for _, v := range rooms {
+					a.noteAuthorLive(dy.User{ID: v.AuthorID, OnAir: v.Live != nil && !v.Live.Ended})
+				}
 			}
 		})
 	}()
@@ -57,6 +60,25 @@ func (a *app) openAccountLive(v dy.Video) {
 	live := *v.Live // opening updates the slot's room, not its preview
 	v.Live = &live
 	a.open(&page{title: v.Author + "的直播", done: true, list: []*slot{{v: v}}})
+}
+
+func (a *app) setLiveChatHidden(hidden bool) {
+	a.liveChatHidden = hidden
+	if chat := a.liveChat; chat != nil {
+		chat.hidden = hidden
+	}
+}
+
+func (a *app) toggleLiveChat() {
+	if a.liveChat == nil || a.theater {
+		return
+	}
+	a.keepLiveRoom()
+	a.setLiveChatHidden(!a.liveChat.hidden && !a.clear)
+	if !a.liveChat.hidden {
+		a.setClear(false)
+		a.notes, a.dms, a.sheet = nil, nil, nil
+	}
 }
 
 func (a *app) syncLiveRoom(p *page) {
@@ -77,7 +99,7 @@ func (a *app) syncLiveRoom(p *page) {
 	}
 	p.list[p.idx].clearDanmaku()
 	ctx, cancel := context.WithCancel(context.Background())
-	chat := &liveRoomView{room: room, cancel: cancel, started: time.Now(), signedIn: a.signedIn, status: "正在连接直播消息…"}
+	chat := &liveRoomView{room: room, cancel: cancel, started: time.Now(), signedIn: a.signedIn, hidden: a.liveChatHidden, status: "正在连接直播消息…"}
 	chat.liveWebPage = liveWebPage{webRID: room.WebRID, alive: func() bool { return a.liveChat == chat }}
 	a.liveChat = chat
 	if chat.signedIn {
@@ -258,6 +280,7 @@ func (a *app) liveMessagePanel(c *ui.Context, chat *liveRoomView) {
 			if !chat.signedIn {
 				ui.Text(c, tl("登录后可发言和看礼物")).FontSize(11).TextColor(pal.muted)
 			}
+			a.liveGiftsToggle(c)
 			if ui.Link(c.Key("gift"), tl("送礼"), "").FontSize(12).TextColor(commentLinkColor).Clicked() {
 				if chat.signedIn {
 					a.openLiveGifts(chat)
@@ -266,25 +289,45 @@ func (a *app) liveMessagePanel(c *ui.Context, chat *liveRoomView) {
 				}
 			}
 			if iconButton(c.Key("close"), iconClose, 15, pal.muted, "关闭直播互动").Clicked() {
-				chat.hidden = true
+				a.setLiveChatHidden(true)
 			}
 		})
-		if chat.status != "" || len(chat.messages) == 0 {
-			ui.Text(c, tl(onOff(chat.status != "", chat.status, "等待直播消息…"))).Padding(4, 14, 8, 14).FontSize(12).TextColor(pal.muted)
+		shown := chat.messages
+		if a.liveHideGifts {
+			shown = slices.DeleteFunc(slices.Clone(shown), func(m dy.LiveMessage) bool { return m.GiftCount > 0 })
 		}
-		if chat.scroll.Y >= chat.scroll.MaxY-3 {
-			chat.scroll.Y = math.MaxFloat32
+		if chat.status != "" || len(shown) == 0 {
+			ui.Text(c, tl(onOff(chat.status != "", chat.status, "等待直播消息…"))).Padding(4, 14, 8, 14).FontSize(12).TextColor(pal.muted)
 		}
 		ui.Column(c).Grow(1).MinHeight(0).Children(func() { // the list, above the field to write in
 			listFoot(c)
-			ui.Scroll(c.Key("messages")).Grow(1).Padding(0, 14, listFade, 14).TrackScroll(&chat.scroll).Children(func() {
-				for _, m := range chat.messages {
+			chatScroll(c.Key("messages"), &chat.scroll, 0, 0, true, func() {
+				for _, m := range shown {
 					a.liveMessageLine(c, m)
 				}
 			})
 		})
 		a.liveCommentInput(c, chat)
 	})
+}
+
+// liveGiftsToggle is 屏蔽礼物 in a live chat's head, the setting 屏蔽直播礼物消息:
+// on, the chat leaves out the gifts that flood it, chat and comments shown
+// as before (#1137).
+func (a *app) liveGiftsToggle(c *ui.Context) {
+	on := a.liveHideGifts
+	color := onOff(on, commentLinkColor, pal.muted)
+	b := ui.ButtonBase(c.Key("hide-gifts")).Row().Gap(2).AlignItems(ui.Center).FocusRing(false).
+		Role(ui.RoleSwitch).Checked(on).Label(tl("屏蔽礼物")).Tooltip(tl("不显示「送出礼物」消息"))
+	b.Children(func() {
+		if on {
+			ui.Icon(c, iconCheck).Size(12, 12).TextColor(color)
+		}
+		ui.Text(c, tl("屏蔽礼物")).FontSize(12).TextColor(color).SingleLine()
+	})
+	if b.Clicked() {
+		a.liveHideGifts = !on
+	}
 }
 
 func (a *app) liveMessageLine(c *ui.Context, msg dy.LiveMessage) {
@@ -338,6 +381,7 @@ func (a *app) liveCommentInput(c *ui.Context, chat *liveRoomView) {
 				Disabled(chat.send == nil || chat.sending || n == 0 || n > dy.LiveCommentLimit)
 			if in.Changed() {
 				chat.sendError = ""
+				a.keepLiveRoom()
 			}
 			if (in.Submitted() && !in.Composing()) || button.Clicked() {
 				a.sendLiveComment(chat)

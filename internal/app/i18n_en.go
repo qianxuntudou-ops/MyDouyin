@@ -10,6 +10,7 @@ import "fmt"
 var enText = mergeEnText(
 	enTextCore,
 	enTextDouyin,
+	enTextCommentPic1259,
 	enTextBili,
 	enTextBiliCDN,
 	enTextHongguo,
@@ -19,8 +20,8 @@ var enText = mergeEnText(
 	enTextYouTube,
 	enTextRenren,
 	enTextSettings,
+	enTextWindowKeys1254,
 	enTextMedia,
-	enTextWeread,
 )
 
 func mergeEnText(tables ...map[string]string) map[string]string {

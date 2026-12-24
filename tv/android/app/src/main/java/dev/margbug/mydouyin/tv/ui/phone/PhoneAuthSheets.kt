@@ -81,6 +81,7 @@ import dev.margbug.mydouyin.tv.ui.designsystem.modeAccentFor
 import dev.margbug.mydouyin.tv.ui.douyinLoginUri
 import dev.margbug.mydouyin.tv.ui.modeSupportsQrLogin
 import dev.margbug.mydouyin.tv.ui.openDouyinApp
+import dev.margbug.mydouyin.tv.ui.pluginSupportsCookieImport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -98,14 +99,18 @@ import kotlinx.serialization.json.jsonPrimitive
 internal enum class LoginMethod(val label: String, val hint: String) {
     QR("扫码 / 设备码登录", "用手机 App 扫码，或在浏览器输入设备码"),
     WEB("网页登录", "在内置网页里登录，登录状态自动导入"),
-    COOKIE("粘贴 Cookie", "粘贴浏览器里的 Cookie 请求头或导出的 JSON"),
+    COOKIE("粘贴 Cookie", "粘贴浏览器里的 Cookie 请求头、cookies.txt 或导出的 JSON"),
     COMPANION("桌面伴侣同步", "同步电脑上已登录的账号"),
 }
 
+/**
+ * The core answers an empty [AuthModeStatus] for a mode it has not built yet (a plugin whose channel was
+ * never opened), so what the mode can do also comes from its card: the same check [AppViewModel.startLogin] makes.
+ */
 internal fun loginMethodsFor(mode: Mode, info: ModeInfo, status: AuthModeStatus?): List<LoginMethod> = buildList {
-    if (status?.canQr ?: modeSupportsQrLogin(mode, info)) add(LoginMethod.QR)
+    if (status?.canQr == true || modeSupportsQrLogin(mode, info)) add(LoginMethod.QR)
     if (WebLoginSite.forMode(mode) != null) add(LoginMethod.WEB)
-    if (status?.canImport == true) add(LoginMethod.COOKIE)
+    if (status?.canImport == true || pluginSupportsCookieImport(mode, info)) add(LoginMethod.COOKIE)
     add(LoginMethod.COMPANION)
 }
 
@@ -116,7 +121,7 @@ internal sealed interface CookiePaste {
     data object Invalid : CookiePaste
 }
 
-internal fun parseCookiePaste(raw: String): CookiePaste {
+internal fun parseCookiePaste(raw: String, nowSec: Long = System.currentTimeMillis() / 1000): CookiePaste {
     val text = raw.trim()
     if (text.startsWith("[")) {
         val array = runCatching { CoreJson.parseToJsonElement(text) as? JsonArray }.getOrNull() ?: return CookiePaste.Invalid
@@ -132,8 +137,49 @@ internal fun parseCookiePaste(raw: String): CookiePaste {
         }
         return if (cookies.isEmpty()) CookiePaste.Invalid else CookiePaste.Json(cookies)
     }
+    parseNetscapeCookies(text, nowSec)?.let { cookies ->
+        return if (cookies.isEmpty()) CookiePaste.Invalid else CookiePaste.Json(cookies)
+    }
     val header = text.removePrefix("Cookie:").removePrefix("cookie:").trim()
     return if (header.contains('=')) CookiePaste.Header(header) else CookiePaste.Invalid
+}
+
+/**
+ * Parses Netscape `cookies.txt` (7 tab-separated columns, supporting `#HttpOnly_` prefix and skipping
+ * expired rows where `expires > 0 && expires <= nowSec`). Returns null if [text] has no Netscape rows.
+ */
+private fun parseNetscapeCookies(text: String, nowSec: Long): List<WebAuthCookie>? {
+    var sawNetscapeLine = false
+    val cookies = mutableListOf<WebAuthCookie>()
+    for (rawLine in text.lineSequence()) {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty()) continue
+        val httpOnly = trimmed.startsWith("#HttpOnly_", ignoreCase = true)
+        val body = if (httpOnly) trimmed.substring("#HttpOnly_".length) else trimmed
+        if (!httpOnly && body.startsWith("#")) continue
+        val fields = body.split('\t', limit = 7)
+        if (fields.size < 7) continue
+        val expiresText = fields[4].trim()
+        val expires = if (expiresText.isEmpty()) 0L else expiresText.toDoubleOrNull()?.toLong() ?: continue
+        sawNetscapeLine = true
+        if (expires > 0L && expires <= nowSec) continue
+        val domain = fields[0].trim().takeIf { it.isNotEmpty() }
+        val path = fields[2].trim().ifEmpty { "/" }
+        val secure = fields[3].trim().equals("TRUE", ignoreCase = true)
+        val name = fields[5].trim()
+        val value = fields[6].trim()
+        if (name.isEmpty() || value.isEmpty()) continue
+        cookies += WebAuthCookie(
+            name = name,
+            value = value,
+            domain = domain,
+            path = path,
+            expires = expires,
+            secure = secure,
+            httpOnly = httpOnly,
+        )
+    }
+    return if (sawNetscapeLine) cookies else null
 }
 
 /**
@@ -293,8 +339,8 @@ private fun CookieImportContent(vm: AppViewModel, mode: Mode, accent: androidx.c
     var error by remember { mutableStateOf("") }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         PhoneText("粘贴 ${vm.modeInfo(mode).label} 的 Cookie", style = PhoneTypography.label)
-        PhoneText("在电脑浏览器登录后，复制请求头里的 Cookie，或用扩展导出的 JSON 数组。", style = PhoneTypography.meta, color = tokens.textTertiary)
-        SheetField(text, { text = it; error = "" }, "Cookie: name=value; …  或  [{\"name\": …}]", singleLine = false)
+        PhoneText("在电脑浏览器登录后，复制请求头里的 Cookie，或粘贴导出的 cookies.txt / JSON 数组。", style = PhoneTypography.meta, color = tokens.textTertiary)
+        SheetField(text, { text = it; error = "" }, "Cookie: name=value; … / cookies.txt / [{\"name\": …}]", singleLine = false)
         if (error.isNotEmpty()) PhoneText(error, style = PhoneTypography.caption, color = tokens.danger)
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             PhoneSecondaryButton("返回", onBack, Modifier.weight(1f))
@@ -417,7 +463,7 @@ internal fun PhoneLoginSheet(vm: AppViewModel) {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (login.retry || login.start is Load.Failed) PhonePrimaryButton("刷新二维码", { vm.startLogin(login.mode) }, accent = accent, height = 36.dp)
                 if (WebLoginSite.forMode(login.mode) != null) PhoneSecondaryButton("网页登录", { vm.startLogin(login.mode, preferWeb = true) })
-                if (vm.auth.modes[login.mode.id]?.canImport == true) PhoneSecondaryButton("粘贴 Cookie", { pasting = true })
+                if (LoginMethod.COOKIE in loginMethodsFor(login.mode, info, vm.auth.modes[login.mode.id])) PhoneSecondaryButton("粘贴 Cookie", { pasting = true })
                 PhoneSecondaryButton("桌面伴侣同步", { sheet.dismiss { vm.closeLogin(); vm.showPage(Page.COMPANION) } })
             }
         }
@@ -436,6 +482,7 @@ internal fun PhoneWebLoginSheet(vm: AppViewModel) {
     val login = vm.webLogin ?: return
     val site = login.site
     val tokens = MyDouyinColors.current
+    val verifying = login.searchQuery != null
     key(site, login.startUrl) {
         var pageError by remember { mutableStateOf("") }
         var imported by remember { mutableStateOf(false) }
@@ -444,17 +491,17 @@ internal fun PhoneWebLoginSheet(vm: AppViewModel) {
         var progress by remember { mutableFloatStateOf(0f) }
         fun cookieHeader(): String = buildSet {
             addAll(collectCookiesForUrl(site.cookieUrl))
-            if (site.allowsNavigation(currentUrl)) addAll(collectCookiesForUrl(currentUrl))
+            if (site.ownsUrl(currentUrl)) addAll(collectCookiesForUrl(currentUrl))
         }.joinToString("; ")
         // Automatic detection: once the site's session cookie differs from what was there when the
-        // sheet opened, import it (one attempt per distinct session).
-        fun session(header: String): String? = site.cookiesForImport(header)?.joinToString("; ") { "${it.name}=${it.value}" }
+        // sheet opened, import it (one attempt per distinct session). A user already signed in who
+        // opens Douyin's search verification keeps the same session, so the sheet waits for「已完成验证」(#970).
         LaunchedEffect(Unit) {
-            var tried = session(cookieHeader())
+            var tried = site.sessionKey(cookieHeader())
             while (isActive) {
                 delay(1500)
                 val header = cookieHeader()
-                val session = session(header) ?: continue
+                val session = site.sessionKey(header) ?: continue
                 val current = vm.webLogin ?: break
                 if (session != tried && !current.importing) {
                     tried = session
@@ -469,7 +516,11 @@ internal fun PhoneWebLoginSheet(vm: AppViewModel) {
                     Column(Modifier.weight(1f)) {
                         PhoneText("登录 ${vm.modeInfo(site.mode).label}", style = PhoneTypography.sheetTitle, maxLines = 1)
                         PhoneText(
-                            if (login.importing) "正在导入登录状态…" else "登录后会自动识别，无需手动操作",
+                            when {
+                                login.importing -> "正在导入登录状态…"
+                                verifying -> "完成页面里的验证后，点「已完成验证」"
+                                else -> "登录后会自动识别，无需手动操作"
+                            },
                             style = PhoneTypography.meta,
                             color = tokens.textSecondary,
                             maxLines = 1,
@@ -554,7 +605,11 @@ internal fun PhoneWebLoginSheet(vm: AppViewModel) {
                 Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     PhoneSecondaryButton("关闭", { sheet.dismiss() }, Modifier.weight(1f))
                     PhonePrimaryButton(
-                        if (login.importing) "导入中…" else "已完成登录",
+                        when {
+                            login.importing -> "导入中…"
+                            verifying -> "已完成验证"
+                            else -> "已完成登录"
+                        },
                         { vm.finishWebLogin(cookieHeader()) { imported = true } },
                         Modifier.weight(1f),
                         accent = modeAccentFor(site.mode, null, tokens.isDark),

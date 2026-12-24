@@ -2,6 +2,7 @@ package yt
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -59,9 +61,17 @@ type Client struct {
 	pendingDeviceID string
 	transCache      map[string]string
 	transCooldown   [3]time.Time
-	owners          map[string]owner // by author name, see FillOwners
-	accounts        []SavedAccount   // the logins kept, see accounts.go
-	activeID        string           // the saved account the session is
+	owners          map[string]owner       // by author name, see FillOwners
+	avatarsByID     map[string]avatarEntry // persistent channel avatar cache by ChannelID
+	avatarsByName   map[string]avatarEntry // persistent channel avatar cache by normalized Name
+	avatarSaveMu    sync.Mutex             // one write of youtube-avatars.json at a time
+	accounts        []SavedAccount         // the logins kept, see accounts.go
+	activeID        string                 // the saved account the session is
+	hidden          Hidden                 // see hidden.go
+	recs            homeRecs               // see Home
+	scriptSTS       playerSTS              // see stsOf
+	refused         map[string]time.Time   // logins playback does not ask as first until then, see refuse
+	hiddenSaveMu    sync.Mutex             // one write of youtube-hidden.json at a time
 
 	nowFn func() time.Time
 }
@@ -75,6 +85,8 @@ func New(cfg Config) *Client {
 		clientVersion: defaultClientVersion,
 		transCache:    make(map[string]string),
 		owners:        make(map[string]owner),
+		avatarsByID:   make(map[string]avatarEntry),
+		avatarsByName: make(map[string]avatarEntry),
 	}
 	if c.baseURL == "" {
 		c.baseURL = defaultBaseURL
@@ -90,12 +102,17 @@ func New(cfg Config) *Client {
 		c.mediaHTTP = cfg.HTTPClient
 	} else {
 		tr := netproxy.NewTransport(c.proxy.Proxy)
+		tr.MaxIdleConns = 128
+		tr.MaxIdleConnsPerHost = 32
+		tr.IdleConnTimeout = 90 * time.Second
 		c.http = &http.Client{Transport: tr, Timeout: 20 * time.Second}
 		// Media streaming uses no whole-request timeout; internal/media enforces per-read idle timeouts.
 		c.mediaHTTP = &http.Client{Transport: tr}
 	}
 	c.loadSavedSession()
 	c.loadSavedAccounts()
+	c.loadHidden()
+	c.loadAvatarCache()
 	return c
 }
 
@@ -156,10 +173,21 @@ func (c *Client) webContext() map[string]any {
 }
 
 func (c *Client) postInnerTube(ctx context.Context, path string, body map[string]any) (map[string]any, error) {
+	return c.postWebAs(ctx, path, body, "")
+}
+
+// postWebAs is postInnerTube signed in with a web sign-in's cookies, or as
+// the anonymous visitor when cookie is "". The two never share a visitorData,
+// which would tie the visitor to the account.
+func (c *Client) postWebAs(ctx context.Context, path string, body map[string]any, cookie string) (map[string]any, error) {
 	if body == nil {
 		body = map[string]any{}
 	}
-	body["context"] = c.webContext()
+	webCtx := c.webContext()
+	if cookie != "" {
+		delete(asMap(webCtx["client"]), "visitorData")
+	}
+	body["context"] = webCtx
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -177,9 +205,16 @@ func (c *Client) postInnerTube(ctx context.Context, path string, body map[string
 	c.mu.RLock()
 	req.Header.Set("X-YouTube-Client-Version", c.clientVersion)
 	c.mu.RUnlock()
-	c.applyVisitorHeader(req)
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Authorization", webAuthorization(cookie, c.now()))
+		req.Header.Set("X-Origin", defaultBaseURL)
+	} else {
+		req.Header.Set("Cookie", consentCookie)
+		c.applyVisitorHeader(req)
+	}
 
-	resp, err := c.http.Do(req)
+	resp, err := c.doSensitive(req)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +230,7 @@ func (c *Client) postInnerTube(ctx context.Context, path string, body map[string
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("yt: decode %s: %w", path, err)
 	}
-	if vis := asString(getPath(out, "responseContext", "visitorData")); vis != "" {
+	if vis := asString(getPath(out, "responseContext", "visitorData")); vis != "" && cookie == "" {
 		c.mu.Lock()
 		if c.visitorData == "" {
 			c.visitorData = vis
@@ -205,10 +240,151 @@ func (c *Client) postInnerTube(ctx context.Context, path string, body map[string
 	return out, nil
 }
 
-// Home returns the signed-in account's recommendations (FEwhat_to_watch).
-// YouTube gives anonymous visitors, and accounts with watch history paused,
-// an empty home, so they get the topic channels interleaved instead.
+// Home returns the signed-in account's recommendations (FEwhat_to_watch),
+// less what it hid (Hidden). YouTube gives anonymous visitors, and
+// accounts with watch history paused, an empty home, so they get the topic
+// channels interleaved instead.
+//
+// A home asked for afresh (continuation "") leaves out what the account's
+// home showed lately and carries on from where it got to (#1295): the TV home
+// is one list of about 66 videos in six pages, so its first page asked for
+// again is the same 13. When too few are new it reads on from the furthest
+// page served, asked for alongside the first page, up to homeTries pages; a
+// page that ends the home, sometimes an empty one, goes on through related
+// videos. When none are new the first page comes back as it is, so a refresh
+// never blanks the feed.
 func (c *Client) Home(ctx context.Context, continuation string) (FeedPage, error) {
+	if continuation != "" {
+		p, err := c.dropHidden(c.home(ctx, continuation))
+		if err == nil {
+			c.hydrateAvatars(ctx, p.Items, nil)
+			c.servedHome(p, false)
+		}
+		return p, err
+	}
+	type page struct {
+		p   FeedPage
+		err error
+	}
+	frontier := c.homeFrontier()
+	ahead := make(chan page, 1)
+	if frontier != "" {
+		go func() {
+			p, err := c.dropHidden(c.home(ctx, frontier))
+			ahead <- page{p, err}
+		}()
+	}
+	first, err := c.dropHidden(c.home(ctx, ""))
+	if err != nil {
+		return first, err
+	}
+	out := FeedPage{Items: c.unseenHome(first.Items)}
+	next := first.Continuation
+	minCards := homeInitialMinCards
+	maxTries := homeInitialTries
+	if frontier != "" {
+		minCards = homeMinCards
+		maxTries = homeTries
+	}
+	for try := 0; try < maxTries && len(out.Items) < minCards; try++ {
+		var p FeedPage
+		if try == 0 && frontier != "" {
+			r := <-ahead
+			p, err = r.p, r.err
+		} else if next != "" {
+			p, err = c.dropHidden(c.home(ctx, next))
+		} else {
+			break
+		}
+		if err != nil {
+			break
+		}
+		out.Items = append(out.Items, c.unseenHome(p.Items)...)
+		next = cmp.Or(p.Continuation, withRelatedTail(first.Items, "").Continuation)
+	}
+	out.Continuation, out.HasMore = next, next != ""
+	if len(out.Items) == 0 {
+		out = first
+	}
+	c.hydrateAvatars(ctx, out.Items, nil)
+	c.servedHome(out, true)
+	return out, nil
+}
+
+// homeRecs is what the home of the session (gen) showed lately, so a home
+// asked for afresh leaves it out (#1295).
+type homeRecs struct {
+	gen   uint64
+	seen  map[string]bool
+	order []string // seen's keys, oldest first
+	next  string   // the continuation after the furthest page served
+}
+
+const (
+	homeSeenCap         = 400 // recent recommendations a fresh home steers clear of
+	homeMinCards        = 12  // fewer new videos than this reads on during refresh
+	homeInitialMinCards = 6   // return promptly on initial load once a full screen of cards is ready
+	homeInitialTries    = 2
+	homeTries           = 3
+)
+
+// homeState is the session's homeRecs, emptied when the session changes.
+// The caller holds c.mu.
+func (c *Client) homeState() *homeRecs {
+	if c.recs.gen != c.sessionGen || c.recs.seen == nil {
+		c.recs = homeRecs{gen: c.sessionGen, seen: map[string]bool{}}
+	}
+	return &c.recs
+}
+
+// show marks v shown and reports whether the home had not shown it lately.
+func (h *homeRecs) show(v Video) bool {
+	k := v.CardKey()
+	if h.seen[k] {
+		return false
+	}
+	h.seen[k] = true
+	h.order = append(h.order, k)
+	return true
+}
+
+// unseenHome keeps the videos of vs the home has not shown lately, and marks
+// them shown.
+func (c *Client) unseenHome(vs []Video) []Video {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h := c.homeState()
+	return slices.DeleteFunc(slices.Clone(vs), func(v Video) bool { return !h.show(v) })
+}
+
+func (c *Client) homeFrontier() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.homeState().next
+}
+
+// servedHome marks p's videos shown and moves the frontier to p's
+// continuation; a scroll moves it only forward from where a fresh home left
+// it, so a later refresh carries on from the furthest page read.
+func (c *Client) servedHome(p FeedPage, fresh bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h := c.homeState()
+	for _, v := range p.Items {
+		h.show(v)
+	}
+	if n := len(h.order) - homeSeenCap; n > 0 {
+		for _, k := range h.order[:n] {
+			delete(h.seen, k)
+		}
+		h.order = slices.Clone(h.order[n:])
+	}
+	if fresh || p.Continuation != "" {
+		h.next = p.Continuation
+	}
+}
+
+func (c *Client) home(ctx context.Context, continuation string) (FeedPage, error) {
 	if p, ok, err := c.relatedFeed(ctx, continuation); ok {
 		return p, err
 	}
@@ -227,14 +403,21 @@ func (c *Client) Home(ctx context.Context, continuation string) (FeedPage, error
 	if len(items) == 0 && continuation == "" {
 		return c.topicWall(ctx)
 	}
-	return FeedPage{Items: items, Continuation: cont, HasMore: cont != ""}, nil
+	// The home runs out after a few pages; it carries on through related
+	// videos, as a topic's wall does, so a refresh always has more to read.
+	return withRelatedTail(items, cont), nil
 }
 
 // TopicFeed returns a topic channel's wall. The wall is a fixed set of
 // shelves with no continuation, so once it runs out the feed carries on
 // through the related videos of its first video. The live channel stops at
-// its wall: what YouTube relates to a live stream is mostly not live.
+// its wall: what YouTube relates to a live stream is mostly not live. What
+// the account hid (Hidden) is left out.
 func (c *Client) TopicFeed(ctx context.Context, browseID, continuation string) (FeedPage, error) {
+	return c.dropHidden(c.topicFeed(ctx, browseID, continuation))
+}
+
+func (c *Client) topicFeed(ctx context.Context, browseID, continuation string) (FeedPage, error) {
 	if p, ok, err := c.relatedFeed(ctx, continuation); ok {
 		return p, err
 	}
@@ -258,6 +441,7 @@ func (c *Client) browseTopic(ctx context.Context, browseID, continuation string)
 		return nil, "", err
 	}
 	items, cont := collectVideosAndContinuation(doc)
+	c.rememberVideos(items)
 	return items, cont, nil
 }
 
@@ -348,6 +532,7 @@ func (c *Client) relatedFeed(ctx context.Context, token string) (page FeedPage, 
 		return FeedPage{}, false, nil
 	}
 	items, cont := collectVideosAndContinuation(root)
+	c.rememberVideos(items)
 	if cont != "" {
 		cont = relatedNextPrefix + cont
 	}
@@ -363,8 +548,55 @@ func (c *Client) authBrowseFeed(ctx context.Context, browseID, continuation stri
 	if err != nil {
 		return FeedPage{}, err
 	}
+	if browseID == BrowseSubs {
+		dropRankedShelves(doc)
+	}
 	items, cont := collectVideosAndContinuation(doc)
-	return FeedPage{Items: items, Continuation: cont, HasMore: cont != ""}, nil
+	page := FeedPage{Items: items, Continuation: cont, HasMore: cont != ""}
+	if browseID == BrowseSubs {
+		page.Items = slices.DeleteFunc(items, func(v Video) bool { return v.PlaylistID != "" })
+		page.Channels = parseSubChannels(doc)
+	}
+	c.hydrateAvatars(ctx, page.Items, page.Channels)
+	return page, nil
+}
+
+var reChannelID = regexp.MustCompile(`UC[A-Za-z0-9_-]{22}`)
+
+// parseSubChannels reads the TV subscriptions page's tabs after 全部, one a
+// channel, whose browse params hold its ID in a protobuf.
+func parseSubChannels(doc map[string]any) []SubChannel {
+	var out []SubChannel
+	for _, tab := range findAll(doc, "tabRenderer") {
+		raw, _ := url.QueryUnescape(asString(getPath(tab, "endpoint", "browseEndpoint", "params")))
+		b, err := decodeBase64Flexible(raw)
+		id := reChannelID.FindString(string(b))
+		if err != nil || id == "" {
+			continue
+		}
+		out = append(out, SubChannel{ID: id, Name: textOf(tab["title"]), Avatar: bestThumbnail(tab["thumbnail"])})
+	}
+	return out
+}
+
+// dropRankedShelves takes the TV subscriptions page's 最相关 shelf out of
+// node. It ranks days-old uploads that the newest-first rows below it also
+// carry, so left in it buries the newest uploads under older ones. Those rows
+// have no header and the Shorts shelf names its type.
+func dropRankedShelves(node any) {
+	switch x := node.(type) {
+	case map[string]any:
+		if sh := asMap(x["shelfRenderer"]); sh != nil && sh["headerRenderer"] != nil && sh["tvhtml5ShelfRendererType"] == nil {
+			delete(x, "shelfRenderer")
+		}
+		for _, v := range x {
+			dropRankedShelves(v)
+		}
+	case []any:
+		for _, v := range x {
+			dropRankedShelves(v)
+		}
+	}
 }
 
 func (c *Client) Subscriptions(ctx context.Context, continuation string) (FeedPage, error) {
@@ -382,16 +614,7 @@ func (c *Client) LibraryFeed(ctx context.Context, browseID, continuation string)
 }
 
 func (c *Client) Search(ctx context.Context, query, continuation string) (FeedPage, error) {
-	body := map[string]any{"query": strings.TrimSpace(query)}
-	if continuation != "" {
-		body = map[string]any{"continuation": continuation}
-	}
-	doc, err := c.postInnerTube(ctx, "search", body)
-	if err != nil {
-		return FeedPage{}, err
-	}
-	items, cont := collectVideosAndContinuation(doc)
-	return FeedPage{Items: items, Continuation: cont, HasMore: cont != ""}, nil
+	return c.SearchFiltered(ctx, query, SearchFilter{}, continuation)
 }
 
 func (c *Client) Suggest(ctx context.Context, query string) ([]string, error) {
@@ -441,6 +664,19 @@ func (c *Client) fetchPage(ctx context.Context, path string) (string, error) {
 	return c.fetchPageAs(ctx, path, "")
 }
 
+// doSensitive keeps cookies, authorization headers and replayable OAuth
+// bodies on the original request, including on 307 and 308 responses.
+func (c *Client) doSensitive(req *http.Request) (*http.Response, error) {
+	hc := *c.http
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
+	if err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("yt: unexpected redirect (HTTP %d)", resp.StatusCode)
+	}
+	return resp, err
+}
+
 // fetchPageAs gets a page's HTML with cookie as its Cookie header, or as
 // the anonymous visitor when cookie is "".
 func (c *Client) fetchPageAs(ctx context.Context, path, cookie string) (string, error) {
@@ -450,12 +686,16 @@ func (c *Client) fetchPageAs(ctx context.Context, path, cookie string) (string, 
 	}
 	req.Header.Set("User-Agent", DefaultUA)
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+	do := c.http.Do
 	if cookie != "" {
 		req.Header.Set("Cookie", cookie)
+		do = c.doSensitive
 	} else {
+		// As /youtubei sends it: without consent an EU exit gets the consent page.
+		req.Header.Set("Cookie", consentCookie)
 		c.applyVisitorHeader(req)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := do(req)
 	if err != nil {
 		return "", err
 	}
@@ -571,20 +811,20 @@ func wantsSignIn(player map[string]any) bool {
 }
 
 // loadWatchPage gets the watch page as the anonymous visitor, and again
-// with the web sign-in when YouTube wants one and there is one.
-func (c *Client) loadWatchPage(ctx context.Context, path string) (watchPage, error) {
-	wp, err := c.readWatchPage(ctx, path, "")
-	if err != nil || !wantsSignIn(wp.player) || c.cfg.WebCookies == nil {
-		return wp, err
+// with the web sign-in cookie gives when YouTube wants one and there is one.
+func (c *Client) loadWatchPage(ctx context.Context, path string, cookie func() string) (wp watchPage, signedIn bool, err error) {
+	wp, err = c.readWatchPage(ctx, path, "")
+	if err != nil || !wantsSignIn(wp.player) {
+		return wp, false, err
 	}
-	cookie := c.cfg.WebCookies()
-	if cookie == "" {
-		return wp, nil
+	signIn := cookie()
+	if signIn == "" {
+		return wp, false, nil
 	}
-	if signed, err := c.readWatchPage(ctx, path, cookie); err == nil {
-		return signed, nil
+	if signed, err := c.readWatchPage(ctx, path, signIn); err == nil {
+		return signed, true, nil
 	}
-	return wp, nil
+	return wp, false, nil
 }
 
 func (c *Client) readWatchPage(ctx context.Context, path, cookie string) (watchPage, error) {
@@ -609,6 +849,7 @@ func (c *Client) readWatchPage(ctx context.Context, path, cookie string) (watchP
 
 func populateWatchFromPlayer(sess *WatchSession, playerResp map[string]any) {
 	id := sess.VideoID
+	sess.preroll = hasPreroll(playerResp)
 	status := playability(playerResp)
 	if status != "" && status != "OK" {
 		reason := asString(getPath(playerResp, "playabilityStatus", "reason"))
@@ -666,18 +907,21 @@ func audioConfigLoudness(ac map[string]any) media.LoudnessMeta {
 	return media.LoudnessMeta{}
 }
 
-func (c *Client) watchViaPlayer(ctx context.Context, id string, sts int, jsURL string) (*WatchSession, bool) {
-	playerResp, err := c.postInnerTube(ctx, "player", map[string]any{
+func watchPath(id string) string { return "/watch?v=" + id + "&hl=zh-CN" }
+
+func playerBody(id string, sts int) map[string]any {
+	return map[string]any{
 		"videoId": id,
 		"playbackContext": map[string]any{
 			"contentPlaybackContext": map[string]any{
 				"signatureTimestamp": sts,
 			},
 		},
-	})
-	if err != nil {
-		return nil, false
 	}
+}
+
+// playerSession is /player's answer for id, whose details are yet to come.
+func (c *Client) playerSession(id, jsURL string, player map[string]any) *WatchSession {
 	c.mu.RLock()
 	cver, vis := c.clientVersion, c.visitorData
 	c.mu.RUnlock()
@@ -689,19 +933,29 @@ func (c *Client) watchViaPlayer(ctx context.Context, id string, sts int, jsURL s
 		DetailPending:  true,
 		AccountPending: c.hasOAuth(),
 	}
-	populateWatchFromPlayer(sess, playerResp)
-	if sess.PlayabilityErr == "" && (sess.ServerABRURL != "" || sess.HLSManifestURL != "") {
-		sess.Detail.Chapters = parseChapters(nil, sess.Detail.FullDescription)
+	populateWatchFromPlayer(sess, player)
+	sess.Detail.Chapters = parseChapters(nil, sess.Detail.FullDescription)
+	return sess
+}
+
+// watchViaPlayer asks /player for id. ok is false when Watch should read
+// the watch page instead; sess is then /player's bot check, if it was one,
+// the answer to give should the watch page not load.
+func (c *Client) watchViaPlayer(ctx context.Context, id string, sts int, jsURL string) (sess *WatchSession, ok bool) {
+	playerResp, err := c.postInnerTube(ctx, "player", playerBody(id, sts))
+	if err != nil {
+		return nil, false
+	}
+	sess = c.playerSession(id, jsURL, playerResp)
+	if sess.playable() {
 		return sess, true
 	}
 	if sess.NeedSignIn {
-		// Retry on /watch when web sign-in cookies exist; otherwise report bot check immediately.
-		if c.cfg.WebCookies != nil && c.cfg.WebCookies() != "" {
-			return nil, false
-		}
+		// /player's bot check is not the watch page's: on the same exit the
+		// anonymous watch page often still plays, web sign-in or not (#1071).
 		sess.DetailPending = false
 		sess.AccountPending = false
-		return sess, true
+		return sess, false
 	}
 	// Stale signatureTimestamp or rejected /player payload: clear sts and fall back to /watch.
 	c.mu.Lock()
@@ -715,7 +969,12 @@ func (c *Client) watchViaPlayer(ctx context.Context, id string, sts int, jsURL s
 // Watch fetches playback metadata for videoID. When signatureTimestamp is
 // known from base.js, it calls /youtubei/v1/player directly (~15-60 KB JSON)
 // and leaves sidebar/account details to WatchDetail; otherwise it falls back
-// to /watch HTML. Neither path blocks playback on TV OAuth state.
+// to /watch HTML.
+//
+// It asks as the web sign-in first when there is one, for what the account
+// is spared or given in playback, as Premium is (#1349), and anonymously
+// when that gets nothing to play. A TV login has no web session: it is
+// asked only once the anonymous answer opens with an ad or wants a sign-in.
 func (c *Client) Watch(ctx context.Context, videoID string) (*WatchSession, error) {
 	id := ExtractVideoID(videoID)
 	if id == "" {
@@ -725,16 +984,50 @@ func (c *Client) Watch(ctx context.Context, videoID string) (*WatchSession, erro
 	c.mu.RLock()
 	sts, jsURL := c.sts, c.playerJSURL
 	c.mu.RUnlock()
-	if sts > 0 {
-		if sess, ok := c.watchViaPlayer(ctx, id, sts, jsURL); ok {
-			return sess, nil
+	signIn := c.webCookie
+	if c.accountFirst() {
+		if cookie := c.webCookie(); cookie != "" && !c.isRefused(webLogin(cookie)) {
+			if sess := c.watchSignedIn(ctx, id, cookie, sts, jsURL); sess != nil {
+				return sess, nil
+			}
+			if sts <= 0 {
+				signIn = func() string { return "" } // its watch page has just been read
+			}
 		}
 	}
+	var botCheck *WatchSession
+	if sts > 0 {
+		sess, ok := c.watchViaPlayer(ctx, id, sts, jsURL)
+		if ok {
+			c.skipPreroll(ctx, sess, sts)
+			return sess, nil
+		}
+		botCheck = sess
+	}
 
-	wp, err := c.loadWatchPage(ctx, "/watch?v="+id+"&hl=zh-CN")
+	wp, signedIn, err := c.loadWatchPage(ctx, watchPath(id), signIn)
 	if err != nil {
+		if botCheck != nil {
+			return c.passBotCheck(ctx, botCheck, sts, true), nil
+		}
 		return nil, err
 	}
+	sess := c.pageSession(id, wp, signedIn)
+	// Not kept in c.sts: /player answers leave out the author's avatar, views
+	// and likes, which a core that reads the page would then lose.
+	pageSTS := cmp.Or(asInt(wp.ytCfg["STS"]), sts)
+	switch {
+	case sess.NeedSignIn:
+		sess = c.passBotCheck(ctx, sess, pageSTS, sts > 0)
+	case sess.playable() && !signedIn:
+		c.skipPreroll(ctx, sess, pageSTS)
+	}
+	return sess, nil
+}
+
+// pageSession is what the watch page wp says of id, and records what it
+// tells of the player.
+func (c *Client) pageSession(id string, wp watchPage, signedIn bool) *WatchSession {
 	htmlStr, ytCfg, playerResp := wp.html, wp.ytCfg, wp.player
 	signing := c.pageSigning(htmlStr, ytCfg, wp.ytCfgRaw)
 
@@ -751,13 +1044,15 @@ func (c *Client) Watch(ctx context.Context, videoID string) (*WatchSession, erro
 		BgChallenge:    signing.BgChallenge,
 		PlayerJSURL:    signing.PlayerJSURL,
 		AccountPending: c.hasOAuth(),
+		SignedIn:       signedIn,
+		fetched:        c.now(),
 	}
 	if sess.ClientVersion == "" {
 		sess.ClientVersion = defaultClientVersion
 	} else {
 		c.mu.Lock()
 		c.clientVersion = sess.ClientVersion
-		if sess.VisitorData != "" {
+		if sess.VisitorData != "" && !signedIn {
 			c.visitorData = sess.VisitorData
 		}
 		if signing.PlayerJSURL != "" {
@@ -770,8 +1065,10 @@ func (c *Client) Watch(ctx context.Context, videoID string) (*WatchSession, erro
 	if initData != nil {
 		parseWatchInitialData(initData, &sess.Detail)
 		sess.Detail.Chapters = parseChapters(initData, sess.Detail.FullDescription)
+		c.rememberAvatar(sess.Detail.ChannelID, sess.Detail.Author, sess.Detail.AuthorAvatar)
+		c.rememberVideos(sess.Detail.Related)
 	}
-	return sess, nil
+	return sess
 }
 
 // WatchDetail fetches the non-blocking watch page metadata (likes, channel
@@ -828,6 +1125,8 @@ func (c *Client) watchDetail(ctx context.Context, videoID, channelID, playlistID
 	if pageDoc != nil {
 		parseWatchInitialData(pageDoc, &detail)
 		detail.Chapters = parseChapters(pageDoc, detail.FullDescription)
+		c.rememberAvatar(detail.ChannelID, detail.Author, detail.AuthorAvatar)
+		c.rememberVideos(detail.Related)
 	}
 	if tvDoc != nil {
 		if playlistID != "" {
@@ -856,58 +1155,13 @@ func (c *Client) Comments(ctx context.Context, token string) (CommentPage, error
 	return parseCommentsResponse(doc), nil
 }
 
+// Channel returns a channel's uploads (its 视频 tab), with whether the
+// account follows it on the first page.
 func (c *Client) Channel(ctx context.Context, channelID, continuation string) (ChannelInfo, error) {
-	body := map[string]any{"browseId": channelID, "params": "EgZ2aWRlb3PyBgQKAjoA"} // Videos tab
-	if continuation != "" {
-		body = map[string]any{"continuation": continuation}
-	}
-	doc, err := c.postInnerTube(ctx, "browse", body)
+	info, err := c.ChannelTab(ctx, channelID, ChannelVideos, continuation)
 	if err != nil {
 		return ChannelInfo{}, err
 	}
-	info := ChannelInfo{ID: channelID}
-	if md := asMap(getPath(doc, "metadata", "channelMetadataRenderer")); md != nil {
-		info.Name = asString(md["title"])
-		info.Description = asString(md["description"])
-		info.Avatar = bestThumbnail(md["avatar"])
-		if vanity := asString(md["vanityChannelUrl"]); vanity != "" {
-			if idx := strings.LastIndex(vanity, "/"); idx >= 0 {
-				info.Handle = vanity[idx+1:]
-			}
-		}
-	}
-	if ph := asMap(getPath(doc, "header", "pageHeaderRenderer", "content", "pageHeaderViewModel")); ph != nil {
-		if n := textOf(getPath(ph, "title", "dynamicTextViewModel", "text")); n != "" {
-			info.Name = n
-		}
-		if av := bestThumbnail(getPath(ph, "image", "decoratedAvatarViewModel", "avatar", "avatarViewModel", "image")); av != "" {
-			info.Avatar = av
-		}
-		if bn := bestThumbnail(getPath(ph, "banner", "imageBannerViewModel", "image")); bn != "" {
-			info.Banner = bn
-		}
-		for _, row := range asSlice(getPath(ph, "metadata", "contentMetadataViewModel", "metadataRows")) {
-			for _, part := range asSlice(getPath(row, "metadataParts")) {
-				t := textOf(getPath(part, "text"))
-				if strings.HasPrefix(t, "@") && info.Handle == "" {
-					info.Handle = t
-				} else if (strings.Contains(t, "subscriber") || strings.Contains(t, "订阅")) && info.SubCountText == "" {
-					info.SubCountText = t
-				}
-			}
-		}
-	} else if ch := asMap(getPath(doc, "header", "c4TabbedHeaderRenderer")); ch != nil {
-		if n := asString(ch["title"]); n != "" {
-			info.Name = n
-		}
-		if av := bestThumbnail(ch["avatar"]); av != "" {
-			info.Avatar = av
-		}
-		if sc := textOf(ch["subscriberCountText"]); sc != "" {
-			info.SubCountText = sc
-		}
-	}
-	info.Videos, info.Continuation = collectVideosAndContinuation(doc)
 	if continuation == "" && c.hasOAuth() {
 		if tv, err := c.postTVInnerTube(ctx, "browse", map[string]any{"browseId": channelID}); err == nil {
 			info.Subscribed = tvSubscribed(tv, channelID)
@@ -1119,33 +1373,6 @@ func (c *Client) SetSubscribed(ctx context.Context, channelID string, subscribe 
 	}
 	_, err := c.postAuthInnerTube(ctx, ep, map[string]any{
 		"channelIds": []string{channelID},
-	})
-	return err
-}
-
-func (c *Client) AddToWatchLater(ctx context.Context, videoID string) error {
-	if !c.HasSession() {
-		return ErrNeedLogin
-	}
-	_, err := c.postAuthInnerTube(ctx, "browse/edit_playlist", map[string]any{
-		"playlistId": "WL",
-		"actions": []map[string]any{
-			{"addedVideoId": videoID, "action": "ACTION_ADD_VIDEO"},
-		},
-	})
-	return err
-}
-
-// RemoveFromWatchLater takes videoID off 稍后观看 (#758).
-func (c *Client) RemoveFromWatchLater(ctx context.Context, videoID string) error {
-	if !c.HasSession() {
-		return ErrNeedLogin
-	}
-	_, err := c.postAuthInnerTube(ctx, "browse/edit_playlist", map[string]any{
-		"playlistId": "WL",
-		"actions": []map[string]any{
-			{"removedVideoId": videoID, "action": "ACTION_REMOVE_VIDEO_BY_VIDEO_ID"},
-		},
 	})
 	return err
 }

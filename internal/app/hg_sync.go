@@ -527,6 +527,14 @@ func hgMergedProgress(h *hgApp, seriesID string) (hg.WatchEntry, bool) {
 	}
 	cloud, hasCloud := h.auth.histBy[seriesID]
 	if !hasCloud || !hg.ShouldPreferCloudProgress(local, hasLocal, cloud) {
+		if hasCloud && hasLocal {
+			local.MarkCloudProgress(cloud.EpisodeIndex, cloud.Position, cloud.Duration) // played through there
+			if local.Duration == 0 && local.EpisodeIndex == cloud.EpisodeIndex && cloud.Duration > 0 {
+				local.Duration = cloud.Duration
+			}
+			local.EpisodeCount = max(local.EpisodeCount, cloud.EpisodeCount)
+			local.AlbumID = cmp.Or(local.AlbumID, cloud.Series.AlbumID)
+		}
 		return local, hasLocal
 	}
 	return hgApplyCloudProgress(local, cloud), true
@@ -576,13 +584,11 @@ func hgApplyCloudProgress(local hg.WatchEntry, cloud hg.CloudProgress) hg.WatchE
 	e.AlbumID = cmp.Or(local.AlbumID, cloud.Series.AlbumID)
 	e.Title = hgFirstNonEmpty(local.Title, cloud.Series.Title)
 	e.CoverURL = hgFirstNonEmpty(local.CoverURL, cloud.Series.CoverURL)
-	if e.EpisodeCount == 0 {
-		e.EpisodeCount = cloud.EpisodeCount
-	}
+	e.EpisodeCount = max(e.EpisodeCount, cloud.EpisodeCount)
 	e.MarkCloudProgress(cloud.EpisodeIndex, cloud.Position, cloud.Duration)
 	e.Positions = maps.Clone(local.Positions)
 	e.SetEpisodeProgress(cloud.EpisodeID, cloud.EpisodeIndex, cloud.Position)
-	if !cloud.UpdatedAt.IsZero() {
+	if cloud.UpdatedAt.After(e.UpdatedAt) {
 		e.UpdatedAt = cloud.UpdatedAt
 	}
 	return e
@@ -598,6 +604,10 @@ type hgTrackEntry struct {
 	InLocal, InCloud bool
 	InFanqie         bool
 	update           string
+	drama            hgDramaSize // the update check's read of the whole drama (#1167)
+	// next is a later season of the same drama, watched but not followed,
+	// that the drama's 继续观看 plays (#937). The row stays its own season (#1078).
+	next hg.WatchEntry
 }
 
 func (e hgTrackEntry) InHongguo() bool {
@@ -612,12 +622,18 @@ func (e *hgTrackEntry) fill(s hg.Series) {
 	e.Title = hgFirstNonEmpty(e.Title, s.Title)
 	e.CoverURL = hgFirstNonEmpty(e.CoverURL, s.CoverURL)
 	e.AlbumID = hgFirstNonEmpty(e.AlbumID, s.AlbumID)
-	if e.EpisodeCount == 0 {
-		e.EpisodeCount = s.EpisodeCount
-	}
+	e.EpisodeCount = max(e.EpisodeCount, s.EpisodeCount)
 	if e.ContentType == 0 {
 		e.ContentType = s.ContentType
 	}
+}
+
+// resumeEntry is where e's drama resumes: its next season if there is one.
+func (e hgTrackEntry) resumeEntry() hgTrackEntry {
+	if e.next.SeriesID == "" {
+		return e
+	}
+	return hgTrackEntry{WatchEntry: e.next, AlbumID: cmp.Or(e.next.AlbumID, e.AlbumID), ContentType: e.ContentType}
 }
 
 func (e hgTrackEntry) series() hg.Series {
@@ -711,10 +727,6 @@ var (
 	hgResPills   = []string{"全部", "待上线", "已上线"}
 )
 
-func hgSplitWatched(entries []hgTrackEntry) [3][]hgTrackEntry {
-	return hgSplit(entries, func(e hgTrackEntry) bool { return hgSeriesDone(e.WatchEntry) })
-}
-
 func hgSortTrack(out []hgTrackEntry) {
 	slices.SortStableFunc(out, func(x, y hgTrackEntry) int { return y.UpdatedAt.Compare(x.UpdatedAt) })
 }
@@ -728,6 +740,16 @@ func hgMergedFavorites(h *hgApp) []hgTrackEntry {
 // hgMergedFavoritesWithFanqie merges Hongguo local/cloud favorites with
 // read-only Fanqie cloud video favorites for display in 我的追剧 (#542).
 func hgMergedFavoritesWithFanqie(h *hgApp, fqFavs []fq.CloudVideoFavorite) []hgTrackEntry {
+	return hgFavoritesFromHistory(h, fqFavs, hgMergedHistory(h))
+}
+
+// The shelf supplies membership and metadata. Take progress from the same
+// visible history as 最近观看, which honors local removals of old cloud rows.
+func hgFavoritesFromHistory(h *hgApp, fqFavs []fq.CloudVideoFavorite, history []hgTrackEntry) []hgTrackEntry {
+	progress := make(map[string]int, len(history))
+	for i, e := range history {
+		progress[e.SeriesID] = i
+	}
 	var out []hgTrackEntry
 	at := map[string]int{}
 	// First appearance fixes the row's place: phone shelf, device-only, then Fanqie-only.
@@ -735,10 +757,16 @@ func hgMergedFavoritesWithFanqie(h *hgApp, fqFavs []fq.CloudVideoFavorite) []hgT
 		if i, ok := at[id]; ok {
 			return &out[i]
 		}
-		e, _ := hgMergedProgress(h, id)
-		e.SeriesID = id
+		e := hgTrackEntry{WatchEntry: hg.WatchEntry{SeriesID: id}}
+		if i, ok := progress[id]; ok {
+			e.WatchEntry, e.AlbumID, e.ContentType = history[i].WatchEntry, history[i].AlbumID, history[i].ContentType
+		} else if h.hist != nil {
+			if local, ok := h.hist.Get(id); ok {
+				e.WatchEntry, e.AlbumID = local, local.AlbumID
+			}
+		}
 		at[id] = len(out)
-		out = append(out, hgTrackEntry{WatchEntry: e, AlbumID: e.AlbumID})
+		out = append(out, e)
 		return &out[len(out)-1]
 	}
 	if h.auth.signedIn {
@@ -753,10 +781,12 @@ func hgMergedFavoritesWithFanqie(h *hgApp, fqFavs []fq.CloudVideoFavorite) []hgT
 	}
 	if h.hist != nil {
 		for _, f := range h.hist.Favorites() {
-			entry(f.SeriesID).InLocal = true
+			e := entry(f.SeriesID)
+			e.InLocal = true
+			e.fill(hg.Series{Title: f.Title, CoverURL: f.CoverURL, AlbumID: f.AlbumID, EpisodeCount: f.EpisodeCount})
 		}
 	}
-	h.rollupFavorites(out, at)
+	h.rollupFavorites(out, at, history)
 	for _, vf := range fqFavs {
 		id := strings.TrimSpace(vf.SeriesID)
 		if id == "" {
@@ -803,8 +833,11 @@ func hgShelfByCollectTime(favs []hg.CloudFavorite) []hg.CloudFavorite {
 	return out
 }
 
-func (h *hgApp) rollupFavorites(rows []hgTrackEntry, at map[string]int) {
-	h.favoriteOrigins = nil
+// rollupFavorites points each followed season at the newest season of its
+// drama watched. Each row stays the season followed, with its own status: a
+// season watched but not followed is no row, only where the drama resumes
+// (#1078).
+func (h *hgApp) rollupFavorites(rows []hgTrackEntry, at map[string]int, history []hgTrackEntry) {
 	if len(rows) == 0 {
 		return
 	}
@@ -816,13 +849,12 @@ func (h *hgApp) rollupFavorites(rows []hgTrackEntry, at map[string]int) {
 		}
 		return out
 	}
-	resumes := hg.FavoriteResumes(entries(rows), entries(hgMergedHistory(h)), func(id string) []hg.Season {
+	resumes := hg.FavoriteResumes(entries(rows), entries(history), func(id string) []hg.Season {
 		if d := h.detailCache[id]; d != nil {
 			return d.seasons
 		}
 		return nil
 	})
-	h.favoriteOrigins = map[string]string{}
 	for i := range rows {
 		row := &rows[i]
 		id := row.SeriesID
@@ -834,7 +866,6 @@ func (h *hgApp) rollupFavorites(rows []hgTrackEntry, at map[string]int) {
 			row.UpdatedAt = latest.UpdatedAt
 			continue
 		}
-		// Explicit favorites remain individually removable in the season drawer.
 		// The first row in a group supplies its collapsed card.
 		if j, exists := at[latest.SeriesID]; exists {
 			if j > i {
@@ -844,11 +875,7 @@ func (h *hgApp) rollupFavorites(rows []hgTrackEntry, at map[string]int) {
 			}
 			continue
 		}
-		h.favoriteOrigins[latest.SeriesID] = id
-		delete(at, id)
-		at[latest.SeriesID] = i
-		row.WatchEntry = latest
-		row.AlbumID = cmp.Or(latest.AlbumID, row.AlbumID)
+		row.next = latest
 	}
 }
 
@@ -907,22 +934,20 @@ func hgMergeHistory(hist *hg.HistoryStore, cloud []hg.CloudProgress) []hgTrackEn
 		if ok {
 			if hg.ShouldPreferCloudProgress(out[i].WatchEntry, true, p) {
 				out[i].WatchEntry = hgApplyCloudProgress(out[i].WatchEntry, p)
+			} else {
+				out[i].MarkCloudProgress(p.EpisodeIndex, p.Position, p.Duration)
+				if out[i].Duration == 0 && out[i].EpisodeIndex == p.EpisodeIndex && p.Duration > 0 {
+					out[i].Duration = p.Duration
+				}
+				if p.UpdatedAt.After(out[i].UpdatedAt) {
+					out[i].UpdatedAt = p.UpdatedAt // watched there last, not as far
+				}
 			}
-			if out[i].EpisodeCount == 0 {
-				out[i].EpisodeCount = p.EpisodeCount
-			}
+			out[i].EpisodeCount = max(out[i].EpisodeCount, p.EpisodeCount)
 		} else {
 			i = len(out)
 			at[p.Series.ID] = i
-			out = append(out, hgTrackEntry{WatchEntry: hg.WatchEntry{
-				SeriesID:     p.Series.ID,
-				EpisodeID:    p.EpisodeID,
-				EpisodeIndex: p.EpisodeIndex,
-				Position:     p.Position,
-				Duration:     p.Duration,
-				UpdatedAt:    p.UpdatedAt,
-				EpisodeCount: p.EpisodeCount,
-			}})
+			out = append(out, hgTrackEntry{WatchEntry: hgApplyCloudProgress(hg.WatchEntry{}, p)})
 		}
 		out[i].InCloud = true
 		out[i].fill(p.Series)
@@ -1077,6 +1102,7 @@ func (a *app) hgFlushDeferredUploads(h *hgApp, gen int) {
 	if len(au.upDeferred) == 0 {
 		return
 	}
+	maps.DeleteFunc(au.upDeferred, func(_ string, p hg.CloudProgress) bool { return hgBehindAccount(h, p) })
 	// Preserve any newer item already queued in upPending.
 	queued := make(map[string]bool, len(au.upPending))
 	for _, x := range au.upPending {
@@ -1152,6 +1178,9 @@ func (a *app) hgSyncProgress(series hg.Series, ep hg.Episode, pos, dur time.Dura
 			return
 		}
 	}
+	if hgBehindAccount(h, p) {
+		return
+	}
 	delete(au.upDeferred, series.ID)
 	au.upRetries = 0
 	au.upLastAt, au.upLastPos, au.upLastEp = now, pos, ep.ID
@@ -1160,6 +1189,25 @@ func (a *app) hgSyncProgress(series hg.Series, ep hg.Episode, pos, dur time.Dura
 		return
 	}
 	a.hgSendProgress(p)
+}
+
+// hgBehindAccount reports whether the account has the series further on than
+// p from a record this device did not go back from by hand: sending p would
+// take every device back (#1026).
+func hgBehindAccount(h *hgApp, p hg.CloudProgress) bool {
+	cloud, ok := h.auth.histBy[p.Series.ID]
+	if !ok || !hg.Ahead(cloud.EpisodeIndex, cloud.Position, p.EpisodeIndex, p.Position) {
+		return false
+	}
+	// Replaying an episode played through, as 继续播放 does a finished series' last (#346).
+	if cloud.EpisodeIndex == p.EpisodeIndex && hg.PlayedThrough(cloud.Position, cloud.Duration) {
+		return false
+	}
+	if h.hist == nil {
+		return true
+	}
+	local, _ := h.hist.Get(p.Series.ID)
+	return !local.RewoundAt.After(cloud.UpdatedAt)
 }
 
 func (a *app) hgSendProgress(p hg.CloudProgress) {
@@ -1359,9 +1407,6 @@ func (a *app) hgSyncFavorite(series hg.Series, add bool) {
 	h := a.hg
 	if h == nil || h.auth.api == nil || !h.auth.signedIn || series.ID == "" {
 		return
-	}
-	if origin := h.favoriteOrigins[series.ID]; add && origin != "" {
-		series.ID = origin
 	}
 	au, api, gen := &h.auth, h.auth.api, h.auth.gen
 	before := au.favs
@@ -1780,7 +1825,7 @@ func (a *app) hgOpenWebLogin() {
 	au.webPhase, au.webStatus = hgWebPreparing, "正在准备官网登录页…"
 	var p *mygo.Page
 	if a.win != nil {
-		v, err := a.win.NewWebView(mygo.WebViewOptions{
+		v, err := newWebView(a.win, mygo.WebViewOptions{
 			URL:             "about:blank",
 			Page:            mygo.PageOptions{UserAgentSuffix: safariUA, PreloadScript: hgWebLoginScrollableDialog},
 			BackgroundColor: onOff(pal.dark, "#1b1c23", "#ffffff"),

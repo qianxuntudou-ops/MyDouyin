@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 
@@ -70,6 +69,13 @@ type historyRemover interface {
 	RemoveHistory(id string) error
 }
 
+// historyOwner is an optional adapter capability for modes with several saved
+// accounts, each with its own watch history on the site.
+type historyOwner interface {
+	// HistoryAccount is the ID of the account in use, "" for none.
+	HistoryAccount() string
+}
+
 // commentReplier is an optional adapter capability for modes that page through
 // replies under a single comment thread (GET /modes/{mode}/comments?replyId=...).
 type commentReplier interface {
@@ -113,6 +119,11 @@ type DetailQuery struct {
 	ID      string
 	SiteKey string
 	Extra   map[string]any
+	// EpisodesOnly is a player's ask: the episodes and where to resume,
+	// without what only a detail page shows. A mode may answer in full.
+	EpisodesOnly bool
+	// Refresh bypasses cached detail/catalog snapshots to check upstream for updates.
+	Refresh bool
 }
 
 // authorHero is the creator heading an author:<id> feed, in every mode but
@@ -224,9 +235,10 @@ func pluginModeInfo(m plugin.Manifest) ModeInfo {
 		Group:        m.EffectiveGroup(),
 		AccentColor:  m.EffectiveAccent(),
 		IsVertical:   m.IsVertical,
-		Capabilities: slices.Clone(m.Capabilities),
+		Capabilities: m.EffectiveCapabilities(),
 		IconURL:      iconURL,
 		IsPlugin:     true,
+		Layout:       m.Layout,
 	}
 }
 

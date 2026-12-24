@@ -11,6 +11,7 @@ ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 
 COPY go.mod go.sum ./
+COPY opendy/ ./opendy/
 RUN go mod download
 
 COPY . .
@@ -39,7 +40,10 @@ RUN if [ -n "${APT_MIRROR}" ] && [ -f /etc/apt/sources.list ]; then \
 
 COPY --from=builder /out/mydouyin-companion /usr/local/bin/mydouyin-companion
 
+# HOME=/data: a `user:` UID with no passwd entry would otherwise get HOME=/,
+# and the TVBox engine caches spider jars under ~/.xiugou_tv_companion.
 ENV MYDOUYIN_DATA_DIR=/data \
+	HOME=/data \
 	MYDOUYIN_COMPANION_PORT=43220 \
 	MYDOUYIN_ADMIN_ADDR=0.0.0.0:43221 \
 	TZ=Asia/Shanghai

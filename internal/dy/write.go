@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,9 +66,13 @@ func (c *Client) SetWeb(w Web) { c.web = w }
 
 // SaveCookies keeps cs as the client's login, in cookies.json too.
 func (c *Client) SaveCookies(cs []Cookie) error {
-	b, _ := json.Marshal(cs)
 	c.cookieSaveMu.Lock()
 	defer c.cookieSaveMu.Unlock()
+	return c.saveCookiesLocked(cs)
+}
+
+func (c *Client) saveCookiesLocked(cs []Cookie) error {
+	b, _ := json.Marshal(cs)
 	if bytes.Equal(b, c.savedCookies) && c.login.Load() != nil {
 		return nil
 	}
@@ -90,8 +95,8 @@ func (c *Client) SaveCookies(cs []Cookie) error {
 // client goes on anonymous.
 func (c *Client) Logout() error {
 	c.cookieSaveMu.Lock()
+	defer c.cookieSaveMu.Unlock()
 	c.savedCookies = nil
-	c.cookieSaveMu.Unlock()
 	for _, f := range []func() (string, error){c.cookieFilePath, c.guardFilePath} {
 		if p, err := f(); err == nil {
 			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -126,12 +131,27 @@ type pageGate struct {
 	cond        *sync.Cond
 	busy        bool
 	interactive int
+	preload     context.CancelFunc
+}
+
+// Navigation ahead of a click is disposable. Never queue it behind a write.
+func (g *pageGate) tryPreload(cancel context.CancelFunc) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.busy || g.interactive > 0 {
+		return false
+	}
+	g.busy, g.preload = true, cancel
+	return true
 }
 
 func (g *pageGate) lock(interactive bool) {
 	g.mu.Lock()
 	if interactive {
 		g.interactive++
+		if g.preload != nil {
+			g.preload()
+		}
 		for g.busy {
 			g.cond.Wait()
 		}
@@ -147,7 +167,7 @@ func (g *pageGate) lock(interactive bool) {
 
 func (g *pageGate) unlock() {
 	g.mu.Lock()
-	g.busy = false
+	g.busy, g.preload = false, nil
 	g.cond.Broadcast()
 	g.mu.Unlock()
 }
@@ -216,6 +236,7 @@ type writeReply struct {
 	Code     *int
 	Text     string
 	Passport string // x-tt-verify-passport-decision, when Douyin sent one
+	NotReady bool   // not sent: the page could not sign it (notSignedJS)
 }
 
 func parseWriteReply(b []byte) (writeReply, error) {
@@ -228,6 +249,8 @@ func parseWriteReply(b []byte) (writeReply, error) {
 // errRetry for an answer worth trying again.
 func (r writeReply) outcome() ([]byte, error) {
 	switch {
+	case r.NotReady:
+		return nil, errNotSigned
 	case r.HTTP == 200 && r.Code != nil && *r.Code == 0:
 		return []byte(r.Text), nil
 	case r.Code != nil && *r.Code == 8:
@@ -281,18 +304,33 @@ func (c *Client) sendOpt(path, query, body, typ string, tries int, interactive, 
 	return err
 }
 
-// Page load can precede signing readiness. Full pages may not expose getStatus.
+// waitForSigningJS sets signingReady once a write from the page carries all
+// Douyin binds a login to: bd-ticket-guard-* and x-tt-session-dtrait. The full
+// page has bdms and is "complete" some 2 s before it loads what adds those
+// (1.6-2.4 s against 3.5-4.1 s, guest page, 2026-12-24), and need not expose
+// ucSecureConsumerSDK. A write sent in between went out without either, which
+// Douyin answers 用户未登录 and logs the session out for (#1455). DTraitSDK comes
+// a moment before its header does; signPage says itself when it is set up.
 const waitForSigningJS = `
 const signingReady = await (async () => {
-  for (let i = 0; ; i++) {
+  for (const start = Date.now(); ;) {
     const sdk = window.ucSecureConsumerSDK;
     const status = sdk && typeof sdk.getStatus === "function" && sdk.getStatus();
-    if (document.readyState === "complete" && window.bdms && (!status || status.state === "ready")) return true;
-    if (i === 20) return false;
+    if (document.readyState === "complete" && window.bdms && window.DTraitSDK && (!status || status.state === "ready")) {
+      if (!window.__mdSigningSince) window.__mdSigningSince = Date.now();
+      if (window.__mdSignReady || Date.now() - window.__mdSigningSince >= 500) return true;
+    }
+    if (Date.now() - start >= 10000) return false; // by the clock: a hidden page's timers run late
     await new Promise(resolve => setTimeout(resolve, 100));
   }
 })();
 `
+
+// notSignedJS leaves a write unsent when signingReady is false.
+const notSignedJS = `if (!signingReady) return { http: 0, text: "", notReady: true };
+`
+
+var errNotSigned = errors.New("抖音网页签名尚未就绪，请稍后重试")
 
 func (c *Client) sendResult(endpoint, query, body, typ string, tries int, interactive, syncCookie bool) ([]byte, error) {
 	writeGate.lock(interactive)
@@ -318,12 +356,7 @@ func (c *Client) sendResult(endpoint, query, body, typ string, tries int, intera
 	args, _ := json.Marshal([]string{u, typ, body})
 	// Douyin exposes x-tt-verify-passport-decision to the page across
 	// origins (#260's log read it so).
-	js := "const [u, type, body] = " + string(args) + ";\n"
-	if interactive {
-		js += waitForSigningJS + `if (!signingReady) throw new Error("抖音网页签名尚未就绪，请稍后重试");
-`
-	}
-	js += `const r = await fetch(u, { method: "POST", credentials: "include", headers: { "content-type": type }, body });
+	js := "const [u, type, body] = " + string(args) + ";\n" + waitForSigningJS + notSignedJS + `const r = await fetch(u, { method: "POST", credentials: "include", headers: { "content-type": type }, body });
 const t = await r.text();
 let code = null;
 try { code = JSON.parse(t).status_code; } catch {}
@@ -366,6 +399,18 @@ return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport:
 	return nil, fmt.Errorf("抖音没接受（HTTP %d）：%.200s", r.HTTP, r.Text)
 }
 
+// waitForPageJS waits for a page that can read. Android and iOS run a script as
+// soon as a document loads, and a visitor's first is not Douyin's page but its
+// 0.3 s check, which then loads the page itself. A read sent from the check, or
+// before bdms signs it, fails. Going to the page ends the script, and the apps
+// run it again there.
+const waitForPageJS = `
+for (const start = Date.now(); document.readyState !== "complete" || !window.bdms;) {
+  if (Date.now() - start >= 8000) throw new Error("抖音网页还没准备好，请稍后重试");
+  await new Promise(resolve => setTimeout(resolve, 100));
+}
+`
+
 // pageGet reads path with query from the page, whose scripts sign it as
 // theirs: a read Douyin holds back from the client for its verification
 // (ErrVerify) it gives the page once the page has passed it (2026-11-19,
@@ -378,6 +423,11 @@ return { http: r.status, code, text: code === 0 ? t : t.slice(0, 300), passport:
 // no captcha: only the captcha's own iframe (…/verifycenter/captcha/v2) or its
 // frameless wrapper counts (2026-11-24, measured on www.douyin.com and signPage).
 func (c *Client) pageGet(path, query string) ([]byte, error) {
+	return c.pageFetch("GET", path, query)
+}
+
+// pageFetch is pageGet with any method, and no body.
+func (c *Client) pageFetch(method, path, query string) ([]byte, error) {
 	writeGate.lock(true)
 	defer writeGate.unlock()
 	if c.web == nil {
@@ -386,7 +436,7 @@ func (c *Client) pageGet(path, query string) ([]byte, error) {
 	args, _ := json.Marshal("https://www.douyin.com" + pagePath(path, query))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	b, err := c.web.Eval(ctx, "const url = "+string(args)+`;
+	b, err := c.web.Eval(ctx, "const url = "+string(args)+";\n"+waitForPageJS+`
 const capEl = document.getElementById("captcha_container");
 const capBefore = capEl ? capEl.childElementCount : 0;
 const bodyBefore = document.body ? document.body.childElementCount : 0;
@@ -417,9 +467,9 @@ return await new Promise((resolve, reject) => {
     if (hasCaptcha()) finish({ http: 200, text: "", verify: true });
   }, 200);
   const to = setTimeout(() => finish({ http: 200, text: "", verify: true }), 10000);
-  fetch(url, { credentials: "include" }).then(async (r) => {
+  fetch(url, { method: "`+method+`", credentials: "include" }).then(async (r) => {
     const text = await r.text();
-    finish({ http: r.status, text });
+    finish({ http: r.status, text, verifyHeader: r.headers.get("x-vc-bdturing-parameters") || "" });
   }).catch((e) => {
     if (!done) {
       done = true;
@@ -433,22 +483,26 @@ return await new Promise((resolve, reject) => {
 		return nil, err
 	}
 	var r struct {
-		HTTP   int
-		Text   string
-		Verify bool
+		HTTP         int
+		Text         string
+		Verify       bool
+		VerifyHeader string `json:"verifyHeader"`
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
 		return nil, err
 	}
 	switch {
-	case r.Verify:
-		return nil, ErrVerify // hidden page mounted or stalled on verification captcha
+	case r.Verify || strings.TrimSpace(r.VerifyHeader) != "":
+		return nil, ErrVerify // hidden page mounted, stalled on, or received verification challenge
 	case r.HTTP == 403 && path == videoDetailPath:
 		return nil, &VideoForbiddenError{SignedIn: hasLoggedInOrTicketGuardCookie(c.cookies().cookie)}
 	case r.HTTP != 200:
 		return nil, fmt.Errorf("dy: %s HTTP %d", path, r.HTTP)
 	case r.Text == "":
 		return nil, ErrVerify // the page is held back too: it has to pass first
+	}
+	if err := notJSON(path, nil, []byte(r.Text)); err != nil {
+		return nil, err
 	}
 	c.syncCookies()
 	return []byte(r.Text), nil
@@ -467,10 +521,18 @@ func (c *Client) SyncCookies() {
 }
 
 // syncCookies saves the page's cookies, which it renews as it goes, while
-// they hold the login.
+// they hold the login. A new login or a logout that finished while the page
+// was read stays: what was read is the login before's (#1440).
 func (c *Client) syncCookies() {
-	if cs, err := c.web.Cookies(); err == nil && LoggedIn(cs) {
-		c.SaveCookies(cs)
+	before := imSession(c.cookies())
+	cs, err := c.web.Cookies()
+	if err != nil || !LoggedIn(cs) {
+		return
+	}
+	c.cookieSaveMu.Lock()
+	defer c.cookieSaveMu.Unlock()
+	if imSession(c.cookies()) == before {
+		_ = c.saveCookiesLocked(cs) // not kept, the next read saves them
 	}
 }
 
@@ -691,13 +753,19 @@ func (c *Client) ShareFriends() ([]Sharee, error) {
 		seen[u.SecUID] = true
 		byStatus[u.FollowStatus] = append(byStatus[u.FollowStatus], u.sharee())
 	}
+	var groups map[string]Sharee
+	var groupErr error
+	var lookup sync.WaitGroup
+	if len(groupIDs) > 0 {
+		lookup.Go(func() { groups, groupErr = c.imGroups(groupIDs) })
+	}
 	users, err := c.imUsers(userIDs)
+	lookup.Wait()
 	if err != nil {
 		return nil, err
 	}
-	groups, err := c.imGroups(groupIDs)
-	if err != nil {
-		return nil, err
+	if groupErr != nil {
+		return nil, groupErr
 	}
 	var out []Sharee
 	for _, e := range chatted {
@@ -718,19 +786,55 @@ func (c *Client) ShareFriends() ([]Sharee, error) {
 // panel opens: by the time a friend is picked the page is there, as on the
 // web, rather than loaded then (#134).
 func (c *Client) PrepareShare(v Video) error {
-	writeGate.lock(true)
-	defer writeGate.unlock()
-	if c.web == nil {
-		return errNoWeb
-	}
 	pageURL := v.PageURL()
 	if pageURL == "" {
 		return errors.New("直播间信息还没准备好")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	return c.web.Load(ctx, pageURL, false)
+	return c.preparePage(pageURL)
 }
+
+// PrepareDM starts loading the same page sendIM uses while the user types.
+func (c *Client) PrepareDM(ch Chat) {
+	if ch.sameLogin(c.cookies()) {
+		_ = c.preparePage(LoginURL)
+	}
+}
+
+func (c *Client) preparePage(pageURL string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !writeGate.tryPreload(cancel) {
+		return nil
+	}
+	defer writeGate.unlock()
+	if c.web == nil {
+		return errNoWeb
+	}
+	err := c.web.Load(ctx, pageURL, false)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+// ErrShareUnconfirmed is a share whose friend's 分享 may have been pressed in
+// the page without Douyin's receipt coming back in time: it may have gone,
+// so it is no failure to send again (#993).
+var ErrShareUnconfirmed = errors.New("分享结果没确认，可能已经发出，请先到私信里看看再决定是否重发")
+
+// A share loads the video's page, then its script looks for the friend's row
+// until shareReceiptWait before its deadline, and presses 分享 only with that
+// long left to read Douyin's receipt. The script reads the wall clock: a page
+// WebView2 does not show runs its timers late, which stretched waits counted
+// in 50 ms steps past the Go deadline, and one deadline shared with the load
+// then cut the script after its click, reporting a delivered share as failed
+// (#993).
+const (
+	shareLoadTimeout   = 40 * time.Second
+	shareScriptTimeout = 45 * time.Second
+	shareReceiptWait   = 20 * time.Second
+	shareEvalMargin    = 3 * time.Second // for the script's own answer to come back
+)
 
 // ShareTo sends the video or live room to one of ShareFriends in a direct
 // message, as the web page's share panel does. With dry it goes as far as
@@ -747,9 +851,10 @@ func (c *Client) ShareTo(v Video, to Sharee, dry bool) error {
 	if pageURL == "" {
 		return errors.New("直播间信息还没准备好")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	if err := c.web.Load(ctx, pageURL, true); err != nil {
+	loadCtx, cancelLoad := context.WithTimeout(context.Background(), shareLoadTimeout)
+	err := c.web.Load(loadCtx, pageURL, true)
+	cancelLoad()
+	if err != nil {
 		return err
 	}
 	defer c.web.Load(context.Background(), "", false) // hidden again, where it is
@@ -757,13 +862,21 @@ func (c *Client) ShareTo(v Video, to Sharee, dry bool) error {
 	if to.Group {
 		groupID = to.ID
 	}
+	deadline := time.Now().Add(shareScriptTimeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline.Add(shareEvalMargin))
+	defer cancel()
 	args, _ := json.Marshal([]any{to.Name, to.Avatar, dry, v.Live != nil, groupID})
-	b, err := c.web.Eval(ctx, "const [name, avatar, dry, live, groupID] = "+string(args)+";\n"+shareJS)
-	if err != nil {
+	clock := fmt.Sprintf("const deadline = %d, receiptWait = %d;\n", deadline.UnixMilli(), shareReceiptWait.Milliseconds())
+	b, err := c.web.Eval(ctx, "const [name, avatar, dry, live, groupID] = "+string(args)+";\n"+clock+shareJS)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) && !dry:
+		return ErrShareUnconfirmed // the script ran out of time, maybe past its click
+	case err != nil:
 		return err
 	}
 	var r struct {
 		Dry     bool
+		Clicked bool
 		Reply   string
 		Receipt *imSendReply
 	}
@@ -777,6 +890,8 @@ func (c *Client) ShareTo(v Video, to Sharee, dry bool) error {
 		if err := r.Receipt.outcome(); err != nil {
 			return err
 		}
+	case r.Clicked && !dry:
+		return ErrShareUnconfirmed
 	case !dry || !r.Dry:
 		return fmt.Errorf("没分享出去：%.200s", r.Reply)
 	}
@@ -788,15 +903,20 @@ func (c *Client) ShareTo(v Video, to Sharee, dry bool) error {
 // button does, finds the friend's row, scrolling the list on for rows it has
 // not drawn yet, clicks its 分享 and reads what the message's sending (imapi
 // /v1/message/send) answered for the same decoder as chat replies.
-// Names compare without spaces and with full-width bars as plain
-// ones: the page shows "斑斓Lab｜AIGC" for the API's "斑斓Lab | AIGC". A row
+// Names compare NFKC-folded, without spaces or zero-width marks: the page
+// shows "斑斓Lab｜AIGC" for the API's "斑斓Lab | AIGC". A name whose emoji
+// the page draws as pictures matches on its text, below an exact one. A row
 // whose name the page keeps from before a rename ("李守洲（11.27广州线下" for
-// "李守洲（1.15杭州线下") is found by its avatar's file instead. The panel's
-// search has missed even the first listed (#53), so try it only after scrolling.
+// "李守洲（1.15杭州线下") is found by its avatar's file instead. A long list
+// scrolled for all its time and never searched (#1061), so the name is
+// searched once the first screens miss; the search has missed even the first
+// listed (#53), so scrolling the whole list is the fallback.
 // A group's row keeps its name in an element of its own beside its member
 // count or tag, so every element of a row is compared, not only its children
-// (#850). A miss says how many shareable rows the panel showed, whether the
-// search ran, and whether the name was there without a 分享 button.
+// (#850), and a name sharing a line only with group badges or counts still
+// matches below an unadorned exact label (#1264). A miss says how many
+// shareable rows the panel showed, whether the search ran, and whether the
+// name was there without a 分享 button.
 const shareJS = `
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const receipt = (http, buffer) => {
@@ -804,30 +924,150 @@ const receipt = (http, buffer) => {
   for (const byte of new Uint8Array(buffer)) binary += String.fromCharCode(byte);
   return {receipt: {http, body: btoa(binary)}};
 };
-const norm = (s) => s.replace(/\s+/g, "").replace(/｜/g, "|");
-const leaves = (root, text) => [...root.querySelectorAll("*")].filter(e => e.children.length === 0 && norm(e.textContent) === norm(text) && e.getBoundingClientRect().width > 0);
+const norm = (s) => String(s).normalize("NFKC").replace(/[\s\u200b-\u200d\u2060\ufe0e\ufe0f]+/g, "");
+const bare = (s) => s.replace(/\p{Extended_Pictographic}|[\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}]/gu, "");
+const leaves = (root, text) => [...root.querySelectorAll("*")].filter(e => norm(e.textContent) === norm(text) && [...e.children].every(c => !norm(c.textContent)) && e.getBoundingClientRect().width > 0);
 const panelOf = () => { let p = leaves(document, "分享给朋友")[0]; while (p && !p.querySelector("input")) p = p.parentElement; return p; };
 const avatarFile = (src) => {
   if (!groupID) return (String(src).match(/aweme-avatar\/([^~.\/?]+)/) || [])[1];
   // Group icons use other CDN paths. Keep the bucket and object key.
-  const path = String(src).replace(/^(https?:)?\/\/[^/]+\//, '').split(/[~?#]/)[0];
+  const path = String(src).replace(/^(https?:)?\/\/[^/]+\//, '').replace(/^img\//, '').split(/[~?#]/)[0];
   return path.includes('/') && !/default|placeholder/i.test(path) ? path : '';
 };
-const file = avatarFile(avatar), target = norm(name);
-const sameName = (s) => s === target || groupID && s.replace(/(?:[（(]\d+人?[）)]|\d+人)$/, '') === target;
-// A nested element is a label of its own when no sibling with text shares its
-// line: a search highlight's pieces do, a group's name above its count does not.
-const ownLine = (e) => {
-  const r = e.getBoundingClientRect(), top = r.top || 0;
-  return [...e.parentElement.children].every(s => s === e || !norm(s.textContent) || Math.abs((s.getBoundingClientRect().top || 0) - top) >= r.height / 2);
+const file = avatarFile(avatar), target = norm(name), looseTarget = bare(target) !== target ? bare(target) : "";
+const groupCountRe = /(?:[（(\[【](?:共|等)?\d+(?:人|位(?:成员)?|成员)?[）)\]】]|(?:[·•/]|共|等)?\d+(?:人|位(?:成员)?|成员))/g;
+const groupSuffixRe = /(?:[（(\[【](?:共|等)?\d+(?:人|位(?:成员)?|成员)?[）)\]】]|(?:[·•/]|共|等)?\d+(?:人|位(?:成员)?|成员)|[（(\[【](?:群|群聊|粉丝群|互关群|兴趣群|好友群|朋友群|聊天群|官方群|铁粉群|挚友群|密友群|同城群|直播群|主播群|多人群|私密群|公开群|内部群)[）)\]】]|[·•/|](?:群聊|粉丝群|互关群|兴趣群|好友群|朋友群|聊天群|官方群|铁粉群|挚友群|密友群|同城群|直播群|主播群|多人群|私密群|公开群|内部群))$/;
+const groupTagRe = /^(?:[（(\[【])?(?:群|群聊|粉丝群|互关群|兴趣群|好友群|朋友群|聊天群|官方群|铁粉群|挚友群|密友群|同城群|直播群|主播群|多人群|私密群|公开群|内部群)(?:[）)\]】])?$/;
+const stripGroupSuffix = (s) => {
+  if (!groupID) return s;
+  let cur = s, prev;
+  do { prev = cur; cur = cur.replace(groupSuffixRe, ''); } while (cur !== prev);
+  return cur;
 };
-const isName = (e) => sameName(norm(e.textContent)) && ownLine(e) && ![...e.children].some(k => sameName(norm(k.textContent)));
+const isGroupMeta = (s) => {
+  if (!s) return true;
+  const rest = s.replace(groupCountRe, '').replace(/[·•/|]+/g, '');
+  return !rest || groupTagRe.test(rest);
+};
+const named = (s, t) => s === t || groupID && stripGroupSuffix(s) === t;
+const sameName = (s) => named(s, target);
+const nearName = (s) => !!looseTarget && named(bare(s), looseTarget);
+// A nested element is a label of its own when no visible sibling with text
+// shares its line: a search highlight's pieces do, a group's name above its
+// count does not. For groups, inline siblings that are purely badges or member
+// counts still let the name stand alone without accepting partial highlights.
+const sameLineSiblings = (e) => {
+  if (!e.parentElement) return [];
+  const r = e.getBoundingClientRect(), top = r.top || 0, h = r.height || 0, bot = top + h;
+  return [...e.parentElement.children].filter(s => {
+    if (s === e || !norm(s.textContent)) return false;
+    const sr = s.getBoundingClientRect();
+    if (sr.width <= 0) return false;
+    const stop = sr.top || 0, sh = sr.height || 0, sbot = stop + sh;
+    if (h > 0 && sh > 0 && Math.min(bot, sbot) - Math.max(top, stop) <= 0) return false;
+    return Math.abs(stop - top) < (h && sh ? Math.min(h, sh) : h) / 2;
+  });
+};
+const ownLine = (e) => sameLineSiblings(e).length === 0;
+const isHighlightTag = (e) => /^(B|EM|MARK|STRONG)$/.test(e.tagName);
+const isTouchingSingleGroupChar = (e, s) => {
+  const r = e.getBoundingClientRect(), sr = s.getBoundingClientRect();
+  if ((r.right > 0 && sr.left > 0 && Math.abs(sr.left - r.right) < 1) || (sr.right > 0 && r.left > 0 && Math.abs(r.left - sr.right) < 1)) return true;
+  if (s.querySelector("img") || s.querySelector("svg") || sr.left >= r.right + 2 || r.left >= sr.right + 2) return false;
+  return e.parentElement && e.parentElement.tagName === "SPAN" && s.tagName === "SPAN";
+};
+const ownGroupLine = (e) => {
+  if (!groupID || isHighlightTag(e)) return false;
+  const sibs = sameLineSiblings(e);
+  return sibs.length > 0 && sibs.every(s => {
+    const st = norm(s.textContent);
+    return isGroupMeta(st) && (st !== "群" || !isTouchingSingleGroupChar(e, s));
+  });
+};
+const emojiAltText = (e) => {
+  const imgs = [...e.querySelectorAll("img")];
+  if (!imgs.some(img => { const a = img.getAttribute('alt'); return a && (/^\[.+\]$/.test(a) || bare(a) !== a); })) return '';
+  const walk = (n) => {
+    if (n.nodeType === 3) return n.nodeValue || '';
+    if (n.tagName === 'IMG') {
+      const a = n.getAttribute('alt') || '';
+      return /^\[.+\]$/.test(a) || bare(a) !== a ? a : '';
+    }
+    if (n.childNodes && n.childNodes.length) return [...n.childNodes].map(walk).join('');
+    return (n.text || '') + [...(n.children || [])].map(walk).join('');
+  };
+  return norm(walk(e));
+};
+const elTexts = (e) => {
+  const out = [];
+  const title = e.getAttribute('title');
+  if (title) out.push(norm(title));
+  const txt = norm(e.textContent);
+  if (txt) out.push(txt);
+  const altTxt = emojiAltText(e);
+  if (altTxt && altTxt !== txt) out.push(altTxt);
+  if (typeof e.innerText === 'string' && e.innerText.includes('\n')) {
+    for (const line of e.innerText.split(/\r?\n/)) {
+      const lt = norm(line);
+      if (lt) out.push(lt);
+    }
+  }
+  return out;
+};
+const stripMetaText = (e) => {
+  if (!groupID || !e.children.length) return '';
+  const kids = [...e.children];
+  if (!kids.some(c => norm(c.textContent) && isGroupMeta(norm(c.textContent)))) return '';
+  const drop = (c, prevEl) => {
+    const ct = norm(c.textContent);
+    if (!ct || !isGroupMeta(ct)) return false;
+    if (ct === "群") {
+      if (e.tagName === "SPAN" && c.tagName === "SPAN") return false;
+      if (prevEl) {
+        const pr = prevEl.getBoundingClientRect(), cr = c.getBoundingClientRect();
+        if (pr.right > 0 && cr.left > 0 && Math.abs(cr.left - pr.right) < 1) return false;
+      }
+    }
+    return true;
+  };
+  let parts, prevEl = null;
+  if (e.childNodes && e.childNodes.length) {
+    parts = [...e.childNodes].map(n => {
+      if (n.nodeType === 3) return n.nodeValue || '';
+      if (n.nodeType === 1) {
+        const skip = drop(n, prevEl);
+        prevEl = n;
+        return skip ? '' : n.textContent;
+      }
+      return '';
+    });
+  } else {
+    parts = [e.text || '', ...kids.map(c => {
+      const skip = drop(c, prevEl);
+      prevEl = c;
+      return skip ? '' : c.textContent;
+    })];
+  }
+  return norm(parts.join(''));
+};
+const isName = (e) => {
+  if (!ownLine(e) && !ownGroupLine(e)) return false;
+  const ts = elTexts(e);
+  if (groupID) { const m = stripMetaText(e); if (m) ts.push(m); }
+  return ts.some(sameName) && ![...e.children].some(k => elTexts(k).some(sameName));
+};
+const isTruncated = (s) => {
+  const base = stripGroupSuffix(s);
+  const prefix = base.replace(/(?:…|\.\.\.)+$/, '');
+  return prefix && prefix !== base && target.startsWith(prefix);
+};
 let rowsSeen = 0, namesSeen = 0;
 const rowButton = () => {
   const panel = panelOf();
   if (!panel) return "no panel";
   const matches = new Map();
   const buttons = [...leaves(panel, "分享"), ...leaves(panel, "发送")];
+  const rowBtns = [...buttons, ...leaves(panel, "已分享"), ...leaves(panel, "已发送")];
   rowsSeen = Math.max(rowsSeen, buttons.length);
   namesSeen = Math.max(namesSeen, [...panel.querySelectorAll("*")].filter(isName).length);
   for (const btn of buttons) {
@@ -835,33 +1075,48 @@ const rowButton = () => {
     const item = groupID && btn.closest('[data-conversation-short-id]');
     const id = item && panel.contains(item) && item.getAttribute('data-conversation-short-id');
     if (id && id !== groupID) continue;
+    let bestScore = 0;
     for (let row = btn.parentElement; row && row !== panel; row = row.parentElement) {
-      if (buttons.some(other => other !== btn && row.contains(other))) break;
+      if (rowBtns.some(other => other !== btn && row.contains(other))) break;
       // Search highlights split a name into spans. Compare the complete label,
       // plus any visible descendant with a title or a line of its own.
       const labels = [...row.children].filter(e => !e.contains(btn) && e.getBoundingClientRect().width > 0);
-      const nested = [...row.querySelectorAll("*")].filter(e => !e.contains(btn) && !btn.contains(e) && e.getBoundingClientRect().width > 0 && (e.getAttribute('title') || ownLine(e)));
-      const texts = [...labels, ...nested].map(e => norm(e.getAttribute('title') || e.textContent));
-      const exact = texts.some(sameName);
+      const visible = [...row.querySelectorAll("*")].filter(e => !e.contains(btn) && !btn.contains(e) && e.getBoundingClientRect().width > 0);
+      const strictEls = [...labels, ...visible.filter(e => e.getAttribute('title') || ownLine(e))];
+      const strictTexts = strictEls.flatMap(elTexts);
+      const metaTexts = groupID ? [
+        ...visible.filter(ownGroupLine).flatMap(elTexts),
+        ...strictEls.map(stripMetaText).filter(Boolean),
+      ] : [];
+      const strictExact = strictTexts.some(sameName);
+      const metaExact = !strictExact && metaTexts.some(sameName);
+      const allTexts = [...strictTexts, ...metaTexts];
+      const near = !strictExact && !metaExact && allTexts.some(nearName);
       const pic = file && [...row.querySelectorAll("img")].some(img => avatarFile(img.currentSrc || img.src) === file);
-      const truncated = texts.some(s => {
-        const prefix = s.replace(/(?:…|\.\.\.)+$/, '');
-        return prefix && prefix !== s && target.startsWith(prefix);
-      });
-      if (id || exact || pic && (!groupID || truncated)) {
-        matches.set(btn, id ? 4 : exact && pic ? 3 : exact ? 2 : 1);
-        break;
-      }
+      const truncated = allTexts.some(isTruncated);
+      const score = id ? 7
+        : strictExact && pic ? 6
+        : strictExact ? 5
+        : metaExact && pic ? 4
+        : metaExact ? 3
+        : near ? 2
+        : pic && (!groupID || truncated) ? 1
+        : 0;
+      if (score > bestScore) bestScore = score;
+      if (bestScore > 0 && (bestScore >= 6 || !file || row.querySelector("img"))) break;
     }
+    if (bestScore > 0) matches.set(btn, bestScore);
   }
   if (!matches.size) return "not listed";
   const best = Math.max(...matches.values());
   const winners = [...matches.keys()].filter(btn => matches.get(btn) === best);
   return winners.length === 1 ? winners[0] : "ambiguous";
 };
+const searchInput = (panel) => panel && [...panel.querySelectorAll("input")].find(i => ['text', 'search'].includes(i.type) && !i.disabled && !i.readOnly && i.getBoundingClientRect().width > 0);
 const filterPanel = (value) => {
-  const input = panelOf()?.querySelector("input");
-  if (!input || !['text','search'].includes(input.type) || input.disabled || input.readOnly) return false;
+  const input = searchInput(panelOf());
+  if (!input) return false;
+  if (typeof input.focus === 'function') input.focus();
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value);
   input.dispatchEvent(new Event('input', {bubbles:true}));
   return true;
@@ -915,8 +1170,11 @@ const findShareIcon = () => {
   }
   return document.querySelector('[data-e2e*="share"]');
 };
+// Looking stops receiptWait before the deadline, by the clock: timers run
+// late in a page not shown, and a share pressed then had no time left (#993).
+const lookBy = deadline - receiptWait;
 let icon = findShareIcon();
-for (let i = 0; i < 200 && !icon; i++) { await sleep(100); icon = findShareIcon(); }
+for (let i = 0; i < 200 && !icon && Date.now() < lookBy; i++) { await sleep(100); icon = findShareIcon(); }
 if (!icon) return { reply: live ? "直播间页没载入分享按钮" : "视频页没载入分享按钮" };
 document.querySelectorAll("video").forEach(v => { v.muted = true; v.pause(); });
 const hover = (e) => { for (const t of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) e.dispatchEvent(new MouseEvent(t, { bubbles: t !== "mouseenter" && t !== "pointerenter", cancelable: true, view: window })); };
@@ -930,10 +1188,24 @@ trigger(icon);
 // 200 ms, scrolling every 150 ms and looking every 50 ms found the 1st and
 // the 13th of 13 in 334–445 ms, where every 500 ms took 420–537 ms (#282,
 // 2026-12-07, logged in, a tab one sees).
-let btn = "", seen = false, clicked = false, searched = false, noSearch = false, hovered = 0, scrolled = 0, stuckAt = 0;
+// The name is searched once two screens, searchAfter ms or the list's end
+// went by without it, and by searchWait before lookBy at the latest; each
+// query has searchWait ms to show its rows. Then a second query, the name's
+// first word, for a name the page writes otherwise; then the whole list again.
+const searchAfter = 1500, searchWait = 2500;
+const queries = [...new Set([String(name).trim(), norm(String(name).split(/[\s|｜()（）\[\]【】《》<>"'“”‘’·•,，、:：;；!！?？\p{Extended_Pictographic}]+/u).find(s => norm(s).length >= 2) || "")])].filter(Boolean);
+let btn = "", seen = false, clicked = false, searched = false, noSearch = false, filtering = false, hovered = 0, scrolled = 0, screens = 0, stuckAt = 0, listedAt = -1, searchedAt = 0, asked = 0, atEnd = false;
+const search = (now) => {
+  if (asked >= queries.length || !filterPanel(queries[asked])) return false;
+  asked++;
+  searched = filtering = true;
+  searchedAt = now;
+  return true;
+};
 const t0 = performance.now();
-for (let i = 0; i < 400 && !(btn instanceof Element); i++) {
+for (let i = 0; i < 2000 && !(btn instanceof Element); i++) {
   if (i > 0) await sleep(50);
+  if (Date.now() >= lookBy) break;
   btn = rowButton();
   if (btn === "ambiguous") break;
   seen = seen || btn !== "no panel";
@@ -946,30 +1218,45 @@ for (let i = 0; i < 400 && !(btn instanceof Element); i++) {
     } else trigger(icon);
     hovered = now;
   }
-  if (btn === "not listed" && now - scrolled >= 150) {
-    scrolled = now;
-    if (scrollOn()) stuckAt = 0;
-    else if (!stuckAt) stuckAt = now;
-    else if (now - stuckAt > 2000) {
-      if (searched) break;
-      if (!filterPanel(name)) { noSearch = true; break; }
-      searched = true;
-      stuckAt = 0;
+  if (btn !== "not listed") continue;
+  if (listedAt < 0) listedAt = now;
+  if (filtering) {
+    if (now - searchedAt < searchWait) {
+      if (now - scrolled >= 150) { scrolled = now; scrollOn(); }
+      continue;
     }
+    if (search(now)) continue;
+    filtering = false;
+    filterPanel('');
+    stuckAt = 0;
+    scrolled = now;
+    continue;
+  }
+  if (!searched && !noSearch && (screens >= 2 || stuckAt || now - listedAt >= searchAfter || Date.now() >= lookBy - searchWait)) {
+    if (search(now)) continue;
+    noSearch = true;
+  }
+  if (now - scrolled >= 150) {
+    scrolled = now;
+    if (scrollOn()) { stuckAt = 0; screens++; }
+    else if (!stuckAt) stuckAt = now;
+    else if (now - stuckAt > 2000) { atEnd = true; break; }
   }
 }
 if (!(btn instanceof Element)) {
-  if (searched) filterPanel('');
+  if (filtering) filterPanel('');
   if (!seen) return {reply: "分享面板没打开"};
   if (btn === "ambiguous") return {reply: "抖音分享面板中有多个同名对象，无法确认收件人"};
-  const how = ["面板列出 " + rowsSeen + " 行可分享", searched ? "已按名字搜索" : noSearch ? "没有可用的搜索框" : "没来得及搜索"];
+  const how = ["面板列出 " + rowsSeen + " 行可分享", searched ? "已按名字搜索（" + queries.slice(0, asked).map(q => "「" + q + "」").join("、") + "）" : noSearch ? "没有可用的搜索框" : "没来得及搜索"];
+  if (atEnd) how.push("已滚到列表底");
   if (namesSeen) how.push(namesSeen + " 处同名但没对上可分享的行");
+  if (Date.now() >= lookBy) how.push("网页太慢，到时间没找到，没有发出");
   return {reply: "抖音网页分享面板未找到可分享的" + (groupID ? "群聊" : "好友") + "「" + name + "」（" + how.join("，") + "）"};
 }
 btn.click();
-for (let i = 0; i < 200 && window.__mdShare === undefined; i++) await sleep(100);
-if (searched) filterPanel('');
-return window.__mdShare || { reply: "等了 20 秒没见到发送" };
+for (let i = 0; i < 200 && window.__mdShare === undefined && Date.now() < deadline; i++) await sleep(100);
+if (filtering) filterPanel('');
+return window.__mdShare || { clicked: true, reply: "点了分享，没等到发送的回执" };
 `
 
 // DeleteDanmaku takes back a bullet comment of the user's own, by its ID,

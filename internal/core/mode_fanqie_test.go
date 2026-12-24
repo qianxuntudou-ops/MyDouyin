@@ -97,6 +97,41 @@ func TestFanqieReaderResumesWhereItWasLeft(t *testing.T) {
 	}
 }
 
+func TestFanqieRemoveRecentKeepsShelfAndResume(t *testing.T) {
+	const book, ch = "7200000000000000001", "7200000000000000101"
+	fakeFanqie(t, book, map[string][]string{ch: {"一", "二"}}, []string{ch})
+	c := startCore(t, Config{})
+	progress := ReadProgress{BookID: book, ItemID: ch, Paragraph: 1}
+	call(t, c, "POST", "/api/v1/fanqie/progress", progress, nil)
+	f, err := c.fanqie()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.AddToShelf(fq.ShelfItem{BookID: book, Title: "四季"}); err != nil {
+		t.Fatal(err)
+	}
+	in := Interaction{Source: ModeFanqie, ID: book, Action: "removeRecent", On: true}
+	if status := call(t, c, "POST", "/api/v1/play/interact", in, nil); status != http.StatusOK {
+		t.Fatalf("removeRecent: HTTP %d", status)
+	}
+	var recent, shelf FeedPage
+	call(t, c, "GET", "/api/v1/modes/fanqie/feed?channel=recent", nil, &recent)
+	call(t, c, "GET", "/api/v1/modes/fanqie/feed?channel=shelf", nil, &shelf)
+	if len(recent.Items) != 0 || len(shelf.Items) != 1 || shelf.Items[0].ID != book {
+		t.Fatalf("recent=%v shelf=%v", recent.Items, shelf.Items)
+	}
+	var again ReadChapter
+	call(t, c, "GET", "/api/v1/fanqie/chapter?book="+book, nil, &again)
+	if again.ItemID != ch || again.Paragraph != 1 {
+		t.Fatalf("lost reading position: %+v", again)
+	}
+	call(t, c, "POST", "/api/v1/fanqie/progress", progress, nil)
+	call(t, c, "GET", "/api/v1/modes/fanqie/feed?channel=recent", nil, &recent)
+	if len(recent.Items) != 1 || recent.Items[0].ID != book {
+		t.Fatalf("reopened book missing: %v", recent.Items)
+	}
+}
+
 func TestFanqieAuthImportCloudShelfProgressAndRemote(t *testing.T) {
 	const (
 		bookID = "7200000000000000001"
@@ -332,7 +367,7 @@ func TestCompanionSyncFanqieSessionAndLosslessShelfMerge(t *testing.T) {
 	}
 	t.Cleanup(func() { newFQService = old })
 
-	compSrv := companion.NewServer(companion.ServerConfig{StateDir: t.TempDir(), Name: "Desktop"}, companion.Handlers{
+	compSrv := companion.NewServer(companion.ServerConfig{Port: companionPort(t), StateDir: t.TempDir(), Name: "Desktop"}, companion.Handlers{
 		Export: func(context.Context, []string) (companion.Export, error) {
 			return companion.Export{Files: []companion.File{
 				{Path: "Douyin/fanqie/fanqie-session.json", Data: deskSessionJSON},
@@ -567,6 +602,7 @@ func TestFanqieOfficialAudioTonesAndPlay(t *testing.T) {
 		bookNoAudio  = "7200000000000000299"
 		ch1          = "7200000000000000211"
 		ch2          = "7200000000000000212"
+		chUnrendered = "7200000000000000213"
 		expireUnix   = int64(1799000000)
 	)
 	audioBytes80 := []byte("FAKE-FANQIE-OFFICIAL-AUDIO-TONE-80-PAYLOAD")
@@ -633,7 +669,7 @@ func TestFanqieOfficialAudioTonesAndPlay(t *testing.T) {
 			mu.Lock()
 			seenFallbackTones = append(seenFallbackTones, tone)
 			mu.Unlock()
-			if tone == "80" {
+			if tone == "80" || itemID == chUnrendered {
 				_, _ = io.WriteString(w, `{"code": 101019, "message": "NO_THIS_TONE"}`)
 				return
 			}
@@ -779,7 +815,16 @@ func TestFanqieOfficialAudioTonesAndPlay(t *testing.T) {
 		t.Fatalf("DELETE /api/v1/play/%s: HTTP %d", play2.SessionID, st)
 	}
 
-	// 5. Input validation and not-found error mapping.
+	// 5. A listed tone with no audio for the chapter answers no_chapter_audio, so the
+	// client streams it.
+	var noAudio struct {
+		Error Error `json:"error"`
+	}
+	if st := call(t, c, "GET", "/api/v1/fanqie/audio/play?book="+bookFallback+"&item="+chUnrendered+"&tone=74", nil, &noAudio); st != http.StatusNotFound || noAudio.Error.Code != "no_chapter_audio" {
+		t.Fatalf("unrendered chapter = HTTP %d %+v, want 404 no_chapter_audio", st, noAudio)
+	}
+
+	// 6. Input validation and not-found error mapping.
 	for _, tc := range []struct {
 		name string
 		path string
@@ -846,6 +891,11 @@ func TestFanqieOfficialAudioStream(t *testing.T) {
 	mux.HandleFunc("/reading/media/streamtts/item/", func(w http.ResponseWriter, r *http.Request) {
 		streamCalls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
+		if _, err := r.Cookie("sessionid"); err != nil {
+			// What Fanqie answers a signed-out reader for a chapter with prebuilt audio.
+			fmt.Fprint(w, `{"code": 102049, "message": "STREAM_TTS_ACCOUNT_GATE"}`)
+			return
+		}
 		var body struct {
 			BookID int64  `json:"book_id"`
 			ItemID int64  `json:"item_id"`
@@ -995,7 +1045,7 @@ func TestFanqieOfficialAudioStream(t *testing.T) {
 
 	c := startCore(t, Config{})
 
-	// 1. Unsigned request returns HTTP 401 need_login without hitting upstream.
+	// 1. Unsigned request goes upstream anonymously; the account gate returns HTTP 401 need_login.
 	var unauthErr errEnvelope
 	if st := call(t, c, "POST", "/api/v1/fanqie/audio/stream", FanqieAudioStreamRequest{
 		BookID: bookID,
@@ -1004,8 +1054,8 @@ func TestFanqieOfficialAudioStream(t *testing.T) {
 	}, &unauthErr); st != http.StatusUnauthorized || unauthErr.Error.Code != "need_login" || unauthErr.Error.Action != ActionLogin {
 		t.Fatalf("unsigned stream = HTTP %d %+v, want 401 need_login", st, unauthErr)
 	}
-	if streamCalls.Load() != 0 {
-		t.Fatalf("unsigned stream hit upstream %d times, want 0", streamCalls.Load())
+	if streamCalls.Load() != 1 {
+		t.Fatalf("unsigned stream hit upstream %d times, want 1 anonymous request", streamCalls.Load())
 	}
 
 	// Sign in via cookie import.

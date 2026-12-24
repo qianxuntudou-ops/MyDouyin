@@ -337,7 +337,7 @@ func (s *stubYTService) WaaGenerateIT(context.Context, string, string) (string, 
 
 func waitYTPost(t *testing.T, a *app, tt *ui.Tester, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(giveUp)
 	for time.Now().Before(deadline) {
 		for {
 			select {
@@ -386,8 +386,13 @@ func TestYTModeSwitchLazyInitAndPersistence(t *testing.T) {
 			return svc
 		},
 	})
+	stubOfflineServices(a)
 	tt := newTester(a)
-	t.Cleanup(func() { a.ytClose() })
+	t.Cleanup(func() {
+		a.ytClose()
+		a.biliClose()
+		stopSettingsSave(a)
+	})
 
 	tt.Frame()
 	if a.yt != nil || initCalls != 0 {
@@ -652,7 +657,9 @@ func TestYTDirectVideoURLOpensSABRPlayerWithSubtitlesAndChapters(t *testing.T) {
 	a.switchMode(modeYouTube)
 	waitYTPost(t, a, tt, func() bool { return opened.len() == 2 })
 	a.yt.player.qualityOpen = true
+	tt.Frame()
 	a.escape()
+	tt.Frame()
 	if a.yt.player.qualityOpen || len(a.yt.stack) != 1 {
 		t.Fatalf("first escape should close popover only: open=%v stack=%d", a.yt.player.qualityOpen, len(a.yt.stack))
 	}
@@ -773,32 +780,6 @@ func TestYTProxyPropagationAndDeviceOAuthLogin(t *testing.T) {
 	}
 }
 
-func TestYTPlayerSignerAndIIFEHelpers(t *testing.T) {
-	t.Parallel()
-	sample := `var _yt_player={};(function(g){var window=this;function helper(x){return x}
-Kza=function(a,b="",c=""){a=new g.Kz(a,!0);a.set("alr","yes");return a};function other(){return 1}})(_yt_player);`
-	if got, err := findYTPlayerSigner(sample); err != nil || got != (ytPlayerSigner{name: "Kza"}) {
-		t.Fatalf("findYTPlayerSigner = %+v, %v; want Kza without setup", got, err)
-	}
-	obfuscated := `g.B=[];
-z6a=function(a,b="",c=""){a.B?1:0};
-Vr=function(a,b=g.d[12],c=g.d[12]){var e=g.B[55]%18215;g.B[e^3330]=e^11157728;a=new g.nk(a,!0);a[g.d[e^3484]](g.d[e^3752],g.d[e^1301]);return a};
-foo(){g.B[54]=1;g.B[55]=513383;b=Vr("");g.B[54]=6790049}`
-	if got, err := findYTPlayerSigner(obfuscated); err != nil || got != (ytPlayerSigner{name: "Vr", setup: "g.B[55]=513383;"}) {
-		t.Fatalf("findYTPlayerSigner(obfuscated) = %+v, %v; want Vr seeded by g.B[55]=513383;", got, err)
-	}
-	body, err := unwrapYTPlayerIIFE(sample)
-	if err != nil {
-		t.Fatalf("unwrapYTPlayerIIFE error: %v", err)
-	}
-	if strings.HasPrefix(body, "var window=this;") {
-		t.Fatalf("expected var window=this; stripped, got %q", body)
-	}
-	if !strings.Contains(body, `a.set("alr","yes")`) {
-		t.Fatalf("unwrapped body missing signer: %q", body)
-	}
-}
-
 // TestYTLiveIntegration runs live end-to-end checks against real YouTube over
 // the configured/system overseas proxy when YT_LIVE=1 is set.
 func TestYTLiveIntegration(t *testing.T) {
@@ -848,12 +829,12 @@ func TestYTLiveIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchText(PlayerJSURL): %v", err)
 	}
-	signer, err := findYTPlayerSigner(jsCode)
+	signer, err := yt.FindPlayerSigner(jsCode)
 	if err != nil {
-		t.Fatalf("findYTPlayerSigner on live base.js (%d bytes): %v", len(jsCode), err)
+		t.Fatalf("yt.FindPlayerSigner on live base.js (%d bytes): %v", len(jsCode), err)
 	}
-	if _, err := unwrapYTPlayerIIFE(jsCode); err != nil {
-		t.Fatalf("unwrapYTPlayerIIFE failed on live base.js: %v", err)
+	if _, err := yt.UnwrapPlayerIIFE(jsCode); err != nil {
+		t.Fatalf("yt.UnwrapPlayerIIFE failed on live base.js: %v", err)
 	}
 	t.Logf("Live base.js (%d bytes): signer=%+v IIFE unwrapped OK", len(jsCode), signer)
 
@@ -1649,27 +1630,43 @@ func TestYTDownloadListForgetsRecordsKeepsFiles(t *testing.T) {
 	}
 }
 
-// A height picked in the quality menu is where every later video starts,
-// the next launch too, falling back to the best below it where a video has
-// none (#128).
-func TestYTFixedQualityCarriesToNextVideos(t *testing.T) {
+// 默认画质 in 设置 is where every video starts, the next launch too, falling
+// back to the best below it, or with none below to the least above, where a
+// video has none (#128). A height picked in the player is that video's (#758).
+func TestYTDefaultQualityAndOneVideosOwn(t *testing.T) {
 	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
-	low := []yt.Format{
-		{Itag: 135, IsVideo: true, MimeType: "video/mp4", Codecs: "avc1", Height: 480, Width: 854},
-		{Itag: 134, IsVideo: true, MimeType: "video/mp4", Codecs: "avc1", Height: 360, Width: 640},
+	format := func(itag, h int) yt.Format {
+		return yt.Format{Itag: itag, IsVideo: true, MimeType: "video/mp4", Codecs: "avc1", Height: h, Width: h * 16 / 9}
 	}
-	a, tt, opened := ytPlayerHarness(t, file, map[string][]yt.Format{"low": low}, nil)
+	a, tt, opened := ytPlayerHarness(t, file, map[string][]yt.Format{
+		"low":  {format(135, 480), format(134, 360)},
+		"high": {format(138, 2160), format(137, 1080)},
+	}, nil)
 
 	if yp := ytOpenAndWait(t, a, tt, "first"); yp.curHeight != 1080 {
 		t.Fatalf("自动 should start at the top, got %dp", yp.curHeight)
 	}
-	a.yt.player.qualityOpen = true
+	a.openModeSettings(modeYouTube)
+	tt.Frame()
+	tvClickScrolled(t, a, tt, "YouTube 固定画质")
 	tt.Frame()
 	if err := tt.Click("720P"); err != nil {
 		t.Fatal(err)
 	}
 	waitYTPost(t, a, tt, func() bool { return a.yt.player.curHeight == 720 && !a.yt.player.loading })
+	a.settingsOpen = false
+	tt.Frame()
+
+	a.yt.player.qualityOpen = true
+	tt.Frame()
+	if err := tt.Click("480P"); err != nil {
+		t.Fatal(err)
+	}
+	waitYTPost(t, a, tt, func() bool { return a.yt.player.curHeight == 480 && !a.yt.player.loading })
+	if a.ytQuality != 720 {
+		t.Fatalf("480P picked for one video changed the default to %d", a.ytQuality)
+	}
 
 	if yp := ytOpenAndWait(t, a, tt, "second"); yp.curHeight != 720 || opened.at(opened.len()-1).opts.SABR.Video.Itag != 136 {
 		t.Fatalf("the next video should start at 720p, got %dp", yp.curHeight)
@@ -1680,12 +1677,15 @@ func TestYTFixedQualityCarriesToNextVideos(t *testing.T) {
 	if yp.curHeight != 480 || !tt.HasText("本片没有 720P，已回退到 480P") {
 		t.Fatalf("a video without 720p should play 480p and say so, got %dp, texts %q", yp.curHeight, tt.Texts())
 	}
+	if yp := ytOpenAndWait(t, a, tt, "high"); yp.curHeight != 1080 {
+		t.Fatalf("a video with nothing at or below 720p should play its closest above, got %dp", yp.curHeight)
+	}
 
 	flushTestSettings(t, a)
 	a2 := &app{}
 	a2.loadSettings(file)
 	if a2.ytQuality != 720 {
-		t.Fatalf("固定画质 not kept for the next launch: %d", a2.ytQuality)
+		t.Fatalf("默认画质 not kept for the next launch: %d", a2.ytQuality)
 	}
 }
 

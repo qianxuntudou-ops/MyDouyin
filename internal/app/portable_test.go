@@ -10,6 +10,8 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"douyin/internal/plugin"
 )
 
 func TestPortablePathsBootstrapAndRedirects(t *testing.T) {
@@ -787,7 +789,7 @@ func TestPortableModeRowDisplaysDataDirAndOpensFolder(t *testing.T) {
 
 	defSettings := settingsFile()
 	defDir := filepath.Dir(defSettings)
-	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, posted: make(chan func(), 8)})
 	a.loadSettings(defSettings)
 	a.setVolume(0.73, false)
 
@@ -842,6 +844,7 @@ func TestPortableModeRowDisplaysDataDirAndOpensFolder(t *testing.T) {
 	if err := tt.Click("便携数据模式开关"); err != nil {
 		t.Fatalf("click portable switch: %v", err)
 	}
+	drainPostedUntil(t, a, 5*time.Second, func() bool { return !a.portableSwitch.busy }) // the copy runs off the UI thread (#995)
 	tt.Frame()
 
 	wantPortableData := filepath.Join(exeDir, portableDataDirName)
@@ -939,5 +942,42 @@ func TestReleaseSanitizesInheritedDevProfileEnv(t *testing.T) {
 	}
 	if got, want := settingsFile(), filepath.Join(wantConfig, "Douyin", "settings.json"); got != want {
 		t.Fatalf("release settingsFile() = %q, want %q", got, want)
+	}
+}
+
+// A dev build's `plugin install` lands in Douyin-dev, where that build's
+// window loads plugins from, and leaves the release profile alone.
+func TestDevBuildCLIInstallsIntoDevProfile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AppData", filepath.Join(home, "AppData"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, "cache"))
+	t.Setenv("MYGO_DEV", "1")
+	origPortable, origDev, origSet := portableState.Load(), devProfileState.Load(), portableSetMygoPath
+	t.Cleanup(func() {
+		portableState.Store(origPortable)
+		devProfileState.Store(origDev)
+		portableSetMygoPath = origSet
+	})
+	portableState.Store(nil)
+	devProfileState.Store(nil)
+	portableSetMygoPath = func(mygo.PathName, string) {} // the WebKit store stays where the other tests' is
+
+	src, err := filepath.Abs("../plugin/builtin/xhs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, _ := os.UserConfigDir() // before the dev profile moves it, by XDG_CONFIG_HOME or AppData
+	InitRuntimePaths()            // as main does before RunCLI
+	var out, errOut strings.Builder
+	if code, handled := RunCLI([]string{"plugin", "install", src}, &out, &errOut); !handled || code != 0 {
+		t.Fatalf("plugin install: handled %v code %d: %s%s", handled, code, out.String(), errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(plugin.DefaultPluginsDir(filepath.Join(base, devProfileDirName)), "xhs", "manifest.json")); err != nil {
+		t.Fatalf("not installed in the dev profile: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(plugin.DefaultPluginsDir(base), "xhs")); !os.IsNotExist(err) {
+		t.Fatalf("installed into the release profile too (%v)", err)
 	}
 }

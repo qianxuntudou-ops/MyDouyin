@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"runtime"
 	"slices"
@@ -36,6 +35,21 @@ const (
 	// before the stall fallback ends the episode (#398).
 	hgEndStallTimeout     = 1500 * time.Millisecond
 	hgLoadingOverlayDelay = 450 * time.Millisecond
+	// hgSeamlessLoadingOverlayDelay holds 「正在解析播放地址…」 back while an
+	// auto-next keeps the last frame on screen: a short drama opens its next
+	// episode in 0.5–1.5s on Windows, so only a real stall shows it (#961).
+	hgSeamlessLoadingOverlayDelay = 2 * time.Second
+	// The next episode is resolved at 75%, or once this little is left to play
+	// at the speed it plays: the last quarter of 50s at 2x is 6s, less than a
+	// slow resolve takes (#1381). hgPrefetchAfter keeps an episode only passed
+	// by from asking for the one after it.
+	hgPrefetchLeft  = 20 * time.Second
+	hgPrefetchAfter = 2 * time.Second
+	// hgAheadLeft is when the next episode, resolved, is opened too. Source
+	// Reader downloads the whole file first, up to 12s seen for 4 MB, but its
+	// second decoder holds some 290 MB meanwhile: no earlier than this.
+	hgAheadLeft       = 10 * time.Second
+	hgAheadReaderLeft = 20 * time.Second
 )
 
 // hgClockPlayer is an optional interface implemented by test doubles for
@@ -116,6 +130,7 @@ type hgPlayer struct {
 	relatedLoaded  bool
 	relatedLoading bool
 	relatedGen     int
+	authorWorks    hgAuthorWorksState
 	feed           bool // in 刷剧: the wheel and ↑/↓ move to another drama
 	epIdx          int
 	epGroup        int
@@ -140,12 +155,13 @@ type hgPlayer struct {
 
 	pb             hg.Playback
 	quality        string
+	activeQuality  string
 	pl             players
 	holdPl         players // outgoing episode kept paused during same-series seamless switch until next opens
 	seamlessSwitch bool    // suppress cover flash during same-series episode cut-over (#502)
 	hadEpisode     bool
 	loading        bool
-	loadingDelay   bool
+	loadingDelay   time.Duration // how long loading runs before its overlay shows; zero shows it at once
 	loadingSince   time.Time
 	cancel         context.CancelFunc
 	loadGen        int
@@ -183,12 +199,13 @@ type hgPlayer struct {
 	dmSettingsOpen bool
 
 	// 75% next-episode pre-resolve & stream pre-warm cache (never populated from browse grids).
-	prefetchEpID string
-	prefetchPB   *hg.Playback
-	prefetchCh   <-chan *hg.Playback
-	prefetchURL  string
-	prefetchWarm *media.WarmVideo
-	prefetchGen  int
+	prefetchEpID  string
+	prefetchPB    *hg.Playback
+	prefetchCh    <-chan *hg.Playback
+	prefetchURL   string
+	prefetchWarm  *media.WarmVideo
+	prefetchAhead *hgAhead // the next episode, opened before this one ends
+	prefetchGen   int
 
 	// Danmaku playback state.
 	danmaku   []hg.Danmaku
@@ -270,7 +287,7 @@ func (hp *hgPlayer) releasePlayer() {
 		hp.cancel = nil
 	}
 	hp.loading = false
-	hp.loadingDelay = false
+	hp.loadingDelay = 0
 	hp.loadingSince = time.Time{}
 	hp.loadGen++
 	hp.pl.close()
@@ -289,11 +306,17 @@ func (hp *hgPlayer) closePrefetch() {
 		hp.prefetchWarm.Close()
 		hp.prefetchWarm = nil
 	}
+	hp.closeAhead()
 	hp.prefetchEpID = ""
 	hp.prefetchPB = nil
 	hp.prefetchCh = nil
 	hp.prefetchURL = ""
 	hp.prefetchGen++
+}
+
+func (hp *hgPlayer) closeAhead() {
+	hp.prefetchAhead.close()
+	hp.prefetchAhead = nil
 }
 
 func hgNonEmptyURLs(urls ...string) []string {
@@ -312,12 +335,64 @@ type hgCandidate struct {
 	url           string
 	dash          *media.DASHSource
 	nextRendition int
+	resolution    string
 }
 
 type hgPlaybackStart struct {
 	pending        <-chan *hg.Playback
 	candidate      int
 	mediaEngineErr error // retry this candidate with Source Reader
+	ahead          *hgAhead
+}
+
+// hgOpened is an episode's stream, open and paused, or why it did not open.
+type hgOpened struct {
+	pb            hg.Playback
+	pl            players
+	err           error
+	nextRendition int
+	readerRetry   *int
+	resolution    string
+	// readerNeeded: Source Reader played an encode Media Engine rejected.
+	// engineBack: Media Engine played one Source Reader could not open.
+	readerNeeded, engineBack bool
+}
+
+// playable reports whether an episode opened a while ago still plays.
+func (o hgOpened) playable() bool {
+	return o.err == nil && o.pl.vp != nil && o.pl.vp.Err() == nil && !hg.IsExpired(o.pb, time.Now())
+}
+
+// hgAhead opens an episode before the one playing ends. Whoever takes it from
+// prefetchAhead plays opened, once done is closed, or closes it.
+type hgAhead struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	opened hgOpened
+}
+
+func (h *hgAhead) isDone() bool {
+	select {
+	case <-h.done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *hgAhead) close() {
+	if h == nil {
+		return
+	}
+	h.cancel()
+	if h.isDone() {
+		h.opened.pl.close()
+		return
+	}
+	go func() {
+		<-h.done
+		h.opened.pl.close()
+	}()
 }
 
 // A stalled Media Engine can leave a fully received HEVC stream at zero
@@ -367,6 +442,7 @@ func hgCandidates(pb hg.Playback, quality string, key []byte) []hgCandidate {
 	for _, st := range hg.OrderedStreams(pb, quality, media.PreferH264) {
 		urls := hgNonEmptyURLs(st.URL, st.BackupURL)
 		start := len(out)
+		res := hg.FormatResolution(st)
 		if len(audioURLs) > 0 && len(urls) > 0 {
 			dash := &media.DASHSource{
 				Video: media.DASHTrack{
@@ -376,12 +452,12 @@ func hgCandidates(pb hg.Playback, quality string, key []byte) []hgCandidate {
 				Audio:    &media.DASHTrack{URLs: audioURLs, InitRange: pb.AudioInitRange, IndexRange: pb.AudioIndexRange, DecryptKey: key},
 				Duration: pb.Duration,
 			}
-			out = append(out, hgCandidate{url: urls[0], dash: dash})
+			out = append(out, hgCandidate{url: urls[0], dash: dash, resolution: res})
 		} else {
 			for _, u := range urls {
 				if !seen[u] {
 					seen[u] = true
-					out = append(out, hgCandidate{url: u})
+					out = append(out, hgCandidate{url: u, resolution: res})
 				}
 			}
 		}
@@ -740,6 +816,9 @@ func (a *app) hgOpenPlayer(series hg.Series, episodes []hg.Episode, epIndex int)
 		prefetchURL:   preURL,
 		prefetchWarm:  preWarm,
 	}
+	if !a.clear && normalizeDefaultVideoPanel(a.defaultVideoPanel) == "comments" {
+		hp.drawerOpen, hp.drawerInit, hp.drawerTab = true, true, hgDrawerTabComments
+	}
 	p := &hgPage{
 		kind:     hgPagePlayer,
 		title:    hgFirstNonEmpty(series.Title, "播放"),
@@ -933,7 +1012,10 @@ func (a *app) hgPlayEpisode(idx int) {
 	}
 
 	hp.reservation = nil
-	delayLoading := hp.hadEpisode
+	var delayLoading time.Duration
+	if hp.hadEpisode {
+		delayLoading = hgLoadingOverlayDelay
+	}
 	hp.hadEpisode = true
 
 	// Checkpoint the outgoing episode before switching away.
@@ -970,7 +1052,13 @@ func (a *app) hgPlayEpisode(idx int) {
 	}
 
 	ep := hp.episodes[idx]
-	resume := h.savedPosition(hp.series.ID, ep)
+	progress, watched := hgMergedProgress(h, hp.series.ID)
+	resume := progress.ResumePosition(ep)
+	// An episode before the one 继续播放 opens is one the user went back to:
+	// the one way the series' synced progress goes back (#1026).
+	if watched && h.hist != nil && ep.Index > 0 && ep.Index < progress.EpisodeIndex && idx != hgResumeEpisodeIndex(hp.episodes, progress) {
+		_ = h.hist.Rewind(hp.series, ep, resume)
+	}
 
 	hp.pb = hg.Playback{}
 	hp.errInfo = hg.ErrorInfo{}
@@ -995,6 +1083,7 @@ func (a *app) hgPlayEpisode(idx int) {
 			warm = hp.prefetchWarm
 			warmURL = hp.prefetchURL
 			hp.prefetchWarm = nil
+			start.ahead, hp.prefetchAhead = hp.prefetchAhead, nil
 		}
 	}
 	hp.closePrefetch()
@@ -1060,6 +1149,8 @@ func (a *app) hgSetQuality(q string) {
 		return
 	}
 	hp.quality = q
+	hp.activeQuality = ""
+	hp.closeAhead() // opened in the quality before; it opens again in this one
 	a.toast = "清晰度：" + q
 	ep, ok := hp.currentEpisode()
 	if !ok {
@@ -1077,7 +1168,9 @@ func (a *app) hgSetQuality(q string) {
 		cachedPB = &cp
 	}
 	hp.releasePlayer()
-	hp.loadingDelay = wasOpen
+	if wasOpen {
+		hp.loadingDelay = hgLoadingOverlayDelay
+	}
 	hp.errInfo = hg.ErrorInfo{}
 	hp.autoRetried = false
 	a.hgLoadEpisodeStream(hp, ep, cachedPB, nil, "", pos, hgPlaybackStart{})
@@ -1147,14 +1240,7 @@ func (a *app) hgPlayerSwitchSeason(sn hg.Season, fromStart bool, eps []hg.Episod
 	hp.clearPreview()
 	hp.releasePlayer()
 	h.seenTrackUpdate(sn.SeriesID, sn.EpisodeCount)
-	hp.series = hg.Series{
-		ID:            sn.SeriesID,
-		Title:         hgFirstNonEmpty(sn.Title, hp.series.Title),
-		CoverURL:      hgFirstNonEmpty(sn.CoverURL, hp.series.CoverURL),
-		EpisodeCount:  sn.EpisodeCount,
-		ReleaseStatus: sn.ReleaseStatus,
-		StatusText:    sn.StatusText,
-	}
+	hp.series = hgSeasonSeries(sn, hp.series)
 	for i := range hp.seasons {
 		hp.seasons[i].Current = hp.seasons[i].SeriesID == sn.SeriesID
 	}
@@ -1376,6 +1462,7 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 	h := a.hg
 	if h == nil || h.svc == nil || hp == nil {
 		warm.Close()
+		start.ahead.close()
 		return
 	}
 	if hp.cancel != nil {
@@ -1391,7 +1478,54 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 
 	gen := hp.loadGen
 	pauseOnOpen := a.pauseOnOpen()
-	svc := h.svc
+	open := a.hgOpener(hp, ep)
+	show := func(o hgOpened) { a.hgShowEpisode(h, hp, ep, o, resume, pauseOnOpen) }
+	ahead := start.ahead
+	start.ahead = nil
+	if ahead != nil && ahead.isDone() {
+		if ahead.opened.playable() {
+			warm.Close()
+			cancel()
+			a.hgNoteReader(ahead.opened)
+			show(ahead.opened)
+			return
+		}
+		ahead.close()
+		ahead = nil
+	}
+
+	go func() {
+		defer warm.Close()
+		var o hgOpened
+		if ahead != nil {
+			select {
+			case <-ahead.done:
+				o = ahead.opened
+			case <-ctx.Done():
+				ahead.close()
+				return
+			}
+		}
+		if ahead == nil || o.err != nil {
+			o = open(ctx, cachedPB, warm, warmURL, start)
+		}
+		a.post(func() {
+			a.hgNoteReader(o)
+			if a.hg != h || h.player != hp || hp.loadGen != gen || ctx.Err() != nil {
+				o.pl.close()
+				cancel()
+				return
+			}
+			cancel()
+			show(o)
+		})
+	}()
+}
+
+// hgOpener returns what opens ep in the quality hp plays, off the UI thread:
+// cachedPB while it lasts, or start's as it is resolved, else a fresh one.
+func (a *app) hgOpener(hp *hgPlayer, ep hg.Episode) func(ctx context.Context, cachedPB *hg.Playback, warm *media.WarmVideo, warmURL string, start hgPlaybackStart) hgOpened {
+	svc := a.hg.svc
 	quality := hp.quality
 	native := a.win != nil && media.NativeAvailable
 	readerFirst := a.hgSourceReader
@@ -1401,12 +1535,10 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 		openFn = a.openHGStreamDefault
 	}
 
-	go func() {
-		defer warm.Close()
+	return func(ctx context.Context, cachedPB *hg.Playback, warm *media.WarmVideo, warmURL string, start hgPlaybackStart) hgOpened {
 		var nextRendition int
 		var readerRetry *int
-		// readerNeeded: Source Reader played an encode Media Engine rejected.
-		// engineBack: Media Engine played one Source Reader could not open.
+		var playedResolution string
 		var readerNeeded, engineBack bool
 		openFromPlayback := func(pb hg.Playback, start hgPlaybackStart) (players, error) {
 			onlyUnsupported := hg.UnsupportedCodec(pb) != ""
@@ -1493,6 +1625,7 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 					}
 				}
 				if viaReader || err == nil {
+					playedResolution = cand.resolution
 					if cand.nextRendition < len(candidates) {
 						nextRendition = cand.nextRendition
 					}
@@ -1527,7 +1660,7 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 			select {
 			case cachedPB = <-start.pending:
 			case <-ctx.Done():
-				return
+				return hgOpened{err: ctx.Err()}
 			}
 		}
 		if cachedPB != nil && (start.candidate > 0 || start.mediaEngineErr != nil || !hg.IsExpired(*cachedPB, time.Now())) {
@@ -1550,84 +1683,87 @@ func (a *app) hgLoadEpisodeStream(hp *hgPlayer, ep hg.Episode, cachedPB *hg.Play
 			}
 		}
 
-		a.post(func() {
-			// Media Engine rejects the same HEVC every time on a computer: once
-			// Source Reader played what it rejected, skip it and its prewarm.
-			if readerNeeded && !a.hgSourceReader {
-				a.hgSourceReader = true
-				log.Printf("hongguo: Media Engine rejects HEVC here; episodes open with Source Reader from now on")
-			} else if engineBack && a.hgSourceReader {
-				a.hgSourceReader = false
-				log.Printf("hongguo: Media Engine played what Source Reader could not; episodes try Media Engine first again")
-			}
-			if a.hg != h || h.player != hp || hp.loadGen != gen || ctx.Err() != nil {
-				pl.close()
-				cancel()
-				return
-			}
-			hp.loading = false
-			hp.loadingDelay = false
-			hp.loadingSince = time.Time{}
-			hp.cancel = nil
-			cancel()
-			hp.pb, hp.nextRendition, hp.readerRetry = pb, nextRendition, readerRetry
-			if err != nil {
-				hp.releaseHold()
-				hp.seamlessSwitch = false
-				pl.close()
-				log.Printf("hongguo: play %s: %v", hp.series.ID, err)
-				hp.errInfo = hgClassifyPlaybackError(pb, err)
-				return
-			}
-			hp.releaseHold()
-			hp.pl = pl
-			if videoPictureReady(pl.vp) {
-				hp.seamlessSwitch = false
-			}
-			hp.errInfo = hg.ErrorInfo{}
-			hp.finished = false
+		return hgOpened{pb, pl, err, nextRendition, readerRetry, playedResolution, readerNeeded, engineBack}
+	}
+}
 
-			startPos := resume
-			if hg.PlayedThrough(startPos, hp.duration()) {
-				startPos = 0
-			}
-			hp.applySpeed(a.rateOf(modeHongguo))
-			if startPos > 0 {
-				hp.seekMedia(startPos)
-			} else {
-				hp.lastAt = 0
-				hp.resume = 0
-			}
-			volumeNow.Store(a.loudness())
-			hp.paused = pauseOnOpen()
-			if hp.paused {
-				hp.pauseMedia()
-			} else {
-				hp.playMedia(a.sound(modeHongguo))
-			}
-			a.syncFollowAway()
-			hp.openedUnchanged = false
-			if h.hist != nil && hp.series.ID != "" {
-				dur := hp.duration()
-				if dur > 0 && ep.Duration <= 0 {
-					ep.Duration = dur
-				}
-				local, hasLocal := h.hist.Get(hp.series.ID)
-				if hasLocal && !local.Finished && hgSameLocalEpisode(local, ep) && (startPos-local.Position).Abs() < time.Second {
-					hp.openedUnchanged = true
-					hp.openedEpID = ep.ID
-					hp.openedEpIdx = ep.Index
-					hp.openedPos = startPos
-					hp.savedAt = time.Now()
-				} else {
-					_ = h.hist.RecordProgressAsync(hp.series, ep, startPos)
-					h.trackRev++
-					hp.savedAt = time.Now()
-					a.hgRecordWatch(hp.series, ep, startPos, dur)
-				}
-			}
-		})
-	}()
+// hgNoteReader: Media Engine rejects the same HEVC every time on a computer:
+// once Source Reader played what it rejected, skip it and its prewarm.
+func (a *app) hgNoteReader(o hgOpened) {
+	if o.readerNeeded && !a.hgSourceReader {
+		a.hgSourceReader = true
+		log.Printf("hongguo: Media Engine rejects HEVC here; episodes open with Source Reader from now on")
+	} else if o.engineBack && a.hgSourceReader {
+		a.hgSourceReader = false
+		log.Printf("hongguo: Media Engine played what Source Reader could not; episodes try Media Engine first again")
+	}
+}
+
+// hgShowEpisode plays ep from resume in the player opened for it, or shows why
+// none did.
+func (a *app) hgShowEpisode(h *hgApp, hp *hgPlayer, ep hg.Episode, o hgOpened, resume time.Duration, pauseOnOpen func() bool) {
+	hp.loading = false
+	hp.loadingDelay = 0
+	hp.loadingSince = time.Time{}
+	hp.cancel = nil
+	hp.pb, hp.nextRendition, hp.readerRetry = o.pb, o.nextRendition, o.readerRetry
+	if o.err != nil {
+		hp.activeQuality = ""
+		hp.releaseHold()
+		hp.seamlessSwitch = false
+		o.pl.close()
+		log.Printf("hongguo: play %s: %v", hp.series.ID, o.err)
+		hp.errInfo = hgClassifyPlaybackError(o.pb, o.err)
+		return
+	}
+	hp.activeQuality = o.resolution
+	hp.releaseHold()
+	hp.pl = o.pl
+	if videoPictureReady(o.pl.vp) {
+		hp.seamlessSwitch = false
+	}
+	hp.errInfo = hg.ErrorInfo{}
+	hp.finished = false
+
+	startPos := resume
+	if hg.PlayedThrough(startPos, hp.duration()) {
+		startPos = 0
+	}
+	hp.applySpeed(a.rateOf(modeHongguo))
+	if startPos > 0 {
+		hp.seekMedia(startPos)
+	} else {
+		hp.lastAt = 0
+		hp.resume = 0
+	}
+	volumeNow.Store(a.loudness())
+	hp.paused = pauseOnOpen()
+	if hp.paused {
+		hp.pauseMedia()
+	} else {
+		hp.playMedia(a.sound(modeHongguo))
+	}
+	a.syncFollowAway()
+	hp.openedUnchanged = false
+	if h.hist != nil && hp.series.ID != "" {
+		dur := hp.duration()
+		if dur > 0 && ep.Duration <= 0 {
+			ep.Duration = dur
+		}
+		local, hasLocal := h.hist.Get(hp.series.ID)
+		if hasLocal && !local.Finished && hgSameLocalEpisode(local, ep) && (startPos-local.Position).Abs() < time.Second {
+			hp.openedUnchanged = true
+			hp.openedEpID = ep.ID
+			hp.openedEpIdx = ep.Index
+			hp.openedPos = startPos
+			hp.savedAt = time.Now()
+		} else {
+			_ = h.hist.RecordProgressAsync(hp.series, ep, startPos)
+			h.trackRev++
+			hp.savedAt = time.Now()
+			a.hgRecordWatch(hp.series, ep, startPos, dur)
+		}
+	}
 }
 
 // hgEnsurePlayerResumed reopens the active Hongguo episode when returning to
@@ -1957,8 +2093,47 @@ func (a *app) hgPrefetchEpisode(hp *hgPlayer, ep hg.Episode) {
 	}()
 }
 
+// hgOpensAhead reports whether the next episode opens beside the one playing.
+// Media Engines share one D3D11 device, and Source Reader uses none, so it
+// opens ahead on any GPU.
+func (a *app) hgOpensAhead() bool {
+	return a.hgOpenAhead && (!a.hgOneEngine || a.hgSourceReader)
+}
+
+// hgOldIntelDriver reports whether gpus, as gpuNames lists them, has an Intel
+// GPU on a driver numbered 20 or lower, the last Intel made for its 4th and
+// 5th generation. On an HD Graphics 4600 with 20.19.15.5171, opening the next
+// episode while one played hung the UI thread for good in the playing one's
+// TransferVideoFrame (#1442). Only that driver is known to; the older ones are
+// taken to be like it.
+func hgOldIntelDriver(gpus []string) bool {
+	return slices.ContainsFunc(gpus, func(gpu string) bool {
+		name, version, _ := strings.Cut(gpu, " 驱动 ")
+		major, _, _ := strings.Cut(version, ".")
+		n, err := strconv.Atoi(major)
+		return err == nil && n <= 20 && strings.HasPrefix(name, "Intel")
+	})
+}
+
+// hgOpenEpisodeAhead opens ep, resolved already, paused, so that the switch to
+// it only has to play it. Opening it takes Media Foundation 0.1s and up, and
+// where Source Reader plays it (#1196), as long as the whole file downloads.
+// An episode that does not open is tried again at the switch.
+func (a *app) hgOpenEpisodeAhead(hp *hgPlayer, ep hg.Episode) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ahead := &hgAhead{cancel: cancel, done: make(chan struct{})}
+	pb, warm, warmURL := *hp.prefetchPB, hp.prefetchWarm, hp.prefetchURL
+	hp.prefetchAhead, hp.prefetchWarm = ahead, nil
+	open := a.hgOpener(hp, ep)
+	go func() {
+		defer close(ahead.done)
+		defer warm.Close()
+		ahead.opened = open(ctx, &pb, warm, warmURL, hgPlaybackStart{})
+	}()
+}
+
 // hgTick advances playback housekeeping once per frame: seek settling,
-// periodic checkpointing, 75% next-episode pre-resolve, danmaku paging,
+// periodic checkpointing, getting the next episode ready, danmaku paging,
 // and EOF auto-next.
 func (a *app) hgTick(hp *hgPlayer, at, dur time.Duration) {
 	a.hgTickAt(hp, at, dur, time.Now())
@@ -2005,7 +2180,7 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 				return
 			}
 			hp.releasePlayer()
-			hp.loadingDelay = true
+			hp.loadingDelay = hgLoadingOverlayDelay
 			hp.errInfo = hg.ErrorInfo{}
 			hp.finished = false
 			a.hgLoadEpisodeStream(hp, ep, cached, nil, "", pos, start)
@@ -2038,11 +2213,16 @@ func (a *app) hgTickAt(hp *hgPlayer, at, dur time.Duration, now time.Time) {
 	// Periodic progress checkpointing every 2s.
 	a.hgCheckpoint(false)
 
-	// 75% pre-resolve for the next episode (at most once per next episode).
-	if dur > 0 && at >= dur*3/4 && hp.epIdx+1 < len(hp.episodes) {
+	// Pre-resolve the next episode (at most once per next episode), then open it.
+	if dur > 0 && hp.epIdx+1 < len(hp.episodes) && hp.episodes[hp.epIdx+1].ID != "" {
 		nextEp := hp.episodes[hp.epIdx+1]
-		if nextEp.ID != "" && hp.prefetchCh == nil && hp.prefetchEpID != nextEp.ID {
-			a.hgPrefetchEpisode(hp, nextEp)
+		left := time.Duration(float64(dur-at) / a.rateOf(modeHongguo))
+		if hp.prefetchEpID != nextEp.ID {
+			if hp.prefetchCh == nil && (at >= dur*3/4 || at >= hgPrefetchAfter && left <= hgPrefetchLeft) {
+				a.hgPrefetchEpisode(hp, nextEp)
+			}
+		} else if a.hgOpensAhead() && hp.prefetchPB != nil && hp.prefetchAhead == nil && left <= onOff(a.hgSourceReader, hgAheadReaderLeft, hgAheadLeft) {
+			a.hgOpenEpisodeAhead(hp, nextEp)
 		}
 	}
 
@@ -2081,6 +2261,9 @@ func (a *app) hgFinish(hp *hgPlayer, at, dur time.Duration) {
 		a.post(func() {
 			if a.hg == h && h.player == hp && hp.epIdx+1 == nextIdx {
 				a.hgPlayEpisodeSeamless(nextIdx)
+				if hp.seamlessSwitch {
+					hp.loadingDelay = hgSeamlessLoadingOverlayDelay
+				}
 			}
 		})
 	} else {
@@ -2329,6 +2512,9 @@ func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 			picture.HandleInput(func(ev ui.InputEvent) bool {
 				// Only the picture owns wheel navigation. The drawer and the
 				// danmaku field have their own input targets outside it.
+				if a.windowWheel(ev) {
+					return true
+				}
 				if ev.Kind != ui.InputScroll || a.hgWheelVolume != (ev.Mods&ui.Alt != 0) {
 					return input(ev)
 				}
@@ -2414,6 +2600,7 @@ func (a *app) hgStage(c *ui.Context, h *hgApp, hp *hgPlayer) {
 
 		a.hgStageStatusOverlay(c, hp)
 		a.stageIndicator(c)
+		a.drawStageClock(c, a.fullScreen(), alpha)
 		subBottom := onOff(wantControls, float32(76), 28)
 		a.syncAndDrawAISubtitle(c, "hg", hp.aiSubSource(), at, hp.paused, false, subBottom, bounds.H)
 
@@ -2448,6 +2635,17 @@ func (a *app) hgPlaybackCover(c *ui.Context, h *hgApp, url string) {
 	})
 }
 
+// feedEpisodeText is the episode 刷剧 shows beside the title, or how many there are.
+func (hp *hgPlayer) feedEpisodeText() string {
+	switch {
+	case len(hp.episodes) > 0:
+		return fmt.Sprintf("第 %d/%d 集", hp.episodeNumber(hp.epIdx), len(hp.episodes))
+	case hp.series.EpisodeCount > 0:
+		return fmt.Sprintf("共 %d 集", hp.series.EpisodeCount)
+	}
+	return ""
+}
+
 func (a *app) hgStageTopOverlay(c *ui.Context, h *hgApp, hp *hgPlayer, alpha float32, active bool) bool {
 	if alpha <= 0.01 && !active {
 		return false
@@ -2474,6 +2672,10 @@ func (a *app) hgStageTopOverlay(c *ui.Context, h *hgApp, hp *hgPlayer, alpha flo
 	}
 	compact := hp.feed && row.Bounds().W > 0 && singleRow < onOff(uiEnglish.Load(), float32(940), 760)
 	stacked := season != "" && compact && singleRow < onOff(uiEnglish.Load(), float32(720), 620)
+	if compact && !stacked {
+		episodeW, _ := c.MeasureText(0, ui.Span{Text: tl(hp.feedEpisodeText()), Size: 12, Weight: 600})
+		stacked = episodeW+18+5+hgFeedBarW(c) > available
+	}
 	if compact {
 		row.Gap(5)
 	}
@@ -2496,10 +2698,8 @@ func (a *app) hgStageTopOverlay(c *ui.Context, h *hgApp, hp *hgPlayer, alpha flo
 		ui.Text(c, tl(hgFirstNonEmpty(hp.series.Title, "剧集播放"))).FontSize(15).FontWeight(700).TextColor(white).SingleLine().Shrink(1).MinWidth(0)
 		var episode string
 		switch {
-		case hp.feed && len(hp.episodes) > 0:
-			episode = fmt.Sprintf("第 %d/%d 集", hp.episodeNumber(hp.epIdx), len(hp.episodes))
-		case hp.feed && hp.series.EpisodeCount > 0:
-			episode = fmt.Sprintf("共 %d 集", hp.series.EpisodeCount)
+		case hp.feed:
+			episode = hp.feedEpisodeText()
 		case len(hp.episodes) > 0:
 			episode = fmt.Sprintf("第 %d 集", hp.episodeNumber(hp.epIdx))
 		}
@@ -2635,14 +2835,14 @@ func (hp *hgPlayer) showLoadingOverlay(c *ui.Context) bool {
 	if !hp.loading {
 		return false
 	}
-	if !hp.loadingDelay {
+	if hp.loadingDelay <= 0 {
 		return true
 	}
 	now := c.Now()
 	if hp.loadingSince.IsZero() {
 		hp.loadingSince = now
 	}
-	if wait := hgLoadingOverlayDelay - now.Sub(hp.loadingSince); wait > 0 {
+	if wait := hp.loadingDelay - now.Sub(hp.loadingSince); wait > 0 {
 		c.After(wait)
 		return false
 	}
@@ -3022,13 +3222,7 @@ func (a *app) hgSubtitleMenu(c *ui.Context, hp *hgPlayer) {
 	label := onOff(a.aiSub.on, "AI 字幕", "字幕")
 	b := chip(c.Key("hg-subtitle"), label, a.aiSub.on)
 	b.Label(tl("字幕：" + label))
-	if b.Clicked() {
-		hp.subtitleOpen = !hp.subtitleOpen
-		if hp.subtitleOpen {
-			hp.qualityOpen, hp.speedOpen, hp.volumeOpen, hp.dmSettingsOpen = false, false, false, false
-		}
-	}
-	barMenu(c, "hg-subtitle-menu", b, &hp.subtitleOpen, 184, func() {
+	a.pickerMenu(c, "hg-subtitle-menu", b, &hp.subtitleOpen, 184, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on).Clicked() {
 			hp.subtitleOpen = false
 			a.setAISubEnabled(false)
@@ -3079,20 +3273,47 @@ func (hp *hgPlayer) qualityShown() string {
 	return "智能"
 }
 
+// activeResolution returns the actual playing resolution label (e.g. "1080P")
+// for hp, falling back to the playback's selected stream when not yet recorded (#1273).
+func (hp *hgPlayer) activeResolution() string {
+	if hp == nil {
+		return ""
+	}
+	if hp.activeQuality != "" {
+		return hp.activeQuality
+	}
+	if len(hp.pb.Streams) > 0 {
+		chosen, _ := hg.SelectStream(hp.pb, hp.quality, media.PreferH264)
+		return hg.FormatResolution(chosen)
+	}
+	return ""
+}
+
+// qualityDisplayLabel formats the player bar quality button label: when 智能 is
+// active and the playing resolution is known, it shows "智能 · 1080P" (#1273).
+func (hp *hgPlayer) qualityDisplayLabel() string {
+	shown := hp.qualityShown()
+	if shown == "智能" {
+		if res := hp.activeResolution(); res != "" {
+			return "智能 · " + res
+		}
+	}
+	return shown
+}
+
 func (a *app) hgQualityMenu(c *ui.Context, hp *hgPlayer) {
 	opts := hp.qualityOptions()
 	shown := hp.qualityShown()
-	b := chip(c.Key("hg-quality"), shown, shown != "智能")
-	b.Label(tl("清晰度：" + shown))
-	if b.Clicked() {
-		hp.qualityOpen = !hp.qualityOpen
-		if hp.qualityOpen {
-			hp.speedOpen, hp.volumeOpen, hp.subtitleOpen, hp.dmSettingsOpen = false, false, false, false
-		}
-	}
-	barMenu(c, "hg-quality-menu", b, &hp.qualityOpen, 96, func() {
+	label := hp.qualityDisplayLabel()
+	b := chip(c.Key("hg-quality"), label, shown != "智能")
+	b.Label(tl("清晰度：" + label))
+	a.pickerMenu(c, "hg-quality-menu", b, &hp.qualityOpen, 124, func() {
 		for _, n := range opts {
-			if choice(c, n, strings.EqualFold(n, shown)).Clicked() {
+			itemLabel := n
+			if n == "智能" && shown == "智能" {
+				itemLabel = label
+			}
+			if choice(c, itemLabel, strings.EqualFold(n, shown)).Clicked() {
 				hp.qualityOpen = false
 				a.hgSetQuality(n)
 			}
@@ -3107,13 +3328,7 @@ func (a *app) hgSpeedMenu(c *ui.Context, hp *hgPlayer) {
 	}
 	b := chip(c.Key("hg-speed"), label, a.speedOf(modeHongguo) != 1)
 	b.Label(tl("倍速：" + label))
-	if b.Clicked() {
-		hp.speedOpen = !hp.speedOpen
-		if hp.speedOpen {
-			hp.qualityOpen, hp.volumeOpen, hp.subtitleOpen, hp.dmSettingsOpen = false, false, false, false
-		}
-	}
-	barMenu(c, "hg-speed-menu", b, &hp.speedOpen, 84, func() {
+	a.pickerMenu(c, "hg-speed-menu", b, &hp.speedOpen, 84, func() {
 		for _, sp := range speeds {
 			name := strconv.FormatFloat(sp, 'f', -1, 64) + "x"
 			if choice(c, name, sp == a.speedOf(modeHongguo)).Clicked() {
@@ -3129,35 +3344,11 @@ func (a *app) hgVolumeButton(c *ui.Context, hp *hgPlayer) {
 	if a.muted || a.volume == 0 {
 		icon = iconMuted
 	}
-	wheel := volumeWheel(a.nudgeVolume)
-	b := iconButton(c.Key("hg-volume"), icon, 17, white, "音量").HandleInput(wheel)
-	if b.Clicked() {
-		hp.volumeOpen = !hp.volumeOpen
-		if hp.volumeOpen {
-			hp.qualityOpen, hp.speedOpen, hp.subtitleOpen, hp.dmSettingsOpen = false, false, false, false
-		}
-	}
-	barMenu(c, "hg-volume-menu", b, &hp.volumeOpen, 48, func() {
-		ui.Text(c, tl(fmt.Sprint(int(math.Round(a.loudness()*100))))).FontSize(12).TextColor(vid.text).AlignSelf(ui.Center).Margin(4, 0)
-		const knob, track = 14, 4
-		v := a.volume
-		if a.muted {
-			v = 0
-		}
-		sl := ui.SliderBase(c.Key("hg-volume-slider"), &v, 0, 1).Vertical().Size(knob+12, 110).PaddingY(knob / 2).Step(0.01).
-			AlignSelf(ui.Center).FocusRing(false).Label(tl("音量大小"))
-		if sl.Changed() {
+	b := iconButton(c.Key("hg-volume"), icon, 17, white, "音量").HandleInput(a.volumeWheel(a.nudgeVolume))
+	a.volumeMenu(c, "hg-volume-menu", b, &hp.volumeOpen, a.nudgeVolume, func() {
+		if v, ok := a.volumeControl(c, "hg-volume", "音量大小", a.loudness(), &a.bar().held); ok {
 			a.setVolume(v, false)
 		}
-		accent := pal.accent
-		sl.Draw(func(p *ui.Painter, r ui.Rect) {
-			top, foot := r.Y+knob/2, r.Y+r.H-knob/2
-			x := r.X + (r.W-track)/2
-			y := foot - (foot-top)*float32(v)
-			p.Fill(ui.Rect{X: x, Y: top - track/2, W: track, H: foot - top + track}, ui.RGBA(255, 255, 255, 0.2), track/2)
-			p.Fill(ui.Rect{X: x, Y: y, W: track, H: foot - y + track/2}, accent, track/2)
-			p.Fill(ui.Rect{X: r.X + (r.W-knob)/2, Y: y - knob/2, W: knob, H: knob}, white, knob/2)
-		})
 		m := iconButton(c.Key("hg-mute"), onOff(a.muted, iconMuted, iconVolume), 15, vid.text, onOff(a.muted, "取消静音", "静音")).AlignSelf(ui.Center)
 		if m.Clicked() {
 			if a.volume == 0 {
@@ -3165,11 +3356,40 @@ func (a *app) hgVolumeButton(c *ui.Context, hp *hgPlayer) {
 			}
 			a.setVolume(a.volume, !a.muted)
 		}
-	}).HandleInput(wheel)
+	})
+}
+
+// hgSeasonSeries is season sn of the drama playing as a series, its title
+// and cover the playing one's where sn has none.
+func hgSeasonSeries(sn hg.Season, playing hg.Series) hg.Series {
+	return hg.Series{
+		ID:            sn.SeriesID,
+		Title:         hgFirstNonEmpty(sn.Title, playing.Title),
+		CoverURL:      hgFirstNonEmpty(sn.CoverURL, playing.CoverURL),
+		EpisodeCount:  sn.EpisodeCount,
+		ReleaseStatus: sn.ReleaseStatus,
+		StatusText:    sn.StatusText,
+	}
+}
+
+// watchedEpisodeFill and watchedEpisodeDot mark a tile of a 选集 drawer, 红果's
+// and a plugin's, whose episode was watched: green, with a dot in its corner.
+func watchedEpisodeFill(tile ui.Element) {
+	tile.Background(tvOKColor.Alpha(0.10)).Border(1, tvOKColor.Alpha(0.28))
+}
+
+func watchedEpisodeDot(c *ui.Context) {
+	ui.Box(c).Absolute().Left(4).Bottom(4).Size(5, 5).Radius(3).Background(tvOKColor).PassThrough().Label(tl("看过"))
 }
 
 func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
-	fav := hgIsFavorited(h, hp.series.ID)
+	// 追剧 is the season the list shows, followed by its own id (#1078): a
+	// season previewed says and toggles its own, named (#1113).
+	favSeries, favSeason := hp.series, ""
+	if p := hp.preview; p != nil {
+		favSeries, favSeason = hgSeasonSeries(p.season, hp.series), hgCurrentSeason(hp.seasons, p.season.SeriesID)
+	}
+	fav := hgIsFavorited(h, favSeries.ID)
 
 	a.panelWidth(ui.Column(c.Key("hg-drawer")), hgDrawerWidth).Radius(12).Clip().Background(pal.raised).Border(1, pal.cardBorder).Children(func() {
 		// Series header
@@ -3192,10 +3412,13 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 				}
 				a.hgShareButton(c, "hg-drawer-share", hp.series, hp.episodeNumber(hp.epIdx))
 				a.hgDownloadAllPill(c, hp)
-				if hp.series.ID != "" {
-					favLabel := onOff(fav, "已追剧", "追剧")
+				if favSeries.ID != "" {
+					favLabel, season := onOff(fav, "已追剧", "追剧"), ""
+					if favSeason != "" {
+						season = tl(favSeason) + " "
+					}
 					fb := ui.ButtonBase(c.Key("hg-drawer-fav")).Height(26).PaddingX(10).Gap(4).Radius(13).
-						AlignItems(ui.Center).FocusRing(false).Label(tl(favLabel))
+						AlignItems(ui.Center).FocusRing(false).Label(fmt.Sprintf("%s%s", season, tl(favLabel)))
 					if fav {
 						fb.Background(pal.accent.Alpha(0.14)).Border(1, pal.accent.Alpha(0.45))
 					} else {
@@ -3203,10 +3426,10 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 					}
 					fb.Children(func() {
 						ui.Icon(c, onOff(fav, iconHeartFill, iconHeart)).Size(12, 12).TextColor(onOff(fav, pal.accent, pal.muted))
-						ui.Text(c, tl(favLabel)).FontSize(12).FontWeight(600).TextColor(onOff(fav, pal.accent, pal.text)).SingleLine()
+						ui.Text(c, fmt.Sprintf("%s%s", season, tl(favLabel))).FontSize(12).FontWeight(600).TextColor(onOff(fav, pal.accent, pal.text)).SingleLine()
 					})
 					if fb.Clicked() {
-						a.hgToggleFavorite(hp.series)
+						a.hgToggleFavorite(favSeries)
 					}
 				}
 			})
@@ -3250,6 +3473,28 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 			} else if hp.drawerTab == subPanelTab {
 				hp.drawerTab = hgDrawerTabEpisodes
 			}
+			pick := func(idx int) {
+				hp.drawerTab = idx
+				switch idx {
+				case hgDrawerTabInfo:
+					if !hp.relatedLoaded && !hp.relatedLoading {
+						a.hgLoadPlayerRelated(hp)
+					}
+				case hgDrawerTabComments:
+					a.hgEnsureActiveComments(hp)
+				case hgDrawerTabDanmaku:
+					if !hp.dmLoaded && !hp.dmLoading {
+						if ep, ok := hp.currentEpisode(); ok {
+							a.hgLoadDanmaku(hp, ep, 0, "")
+						}
+					}
+				}
+			}
+			ids := make([]int, len(tabs))
+			for i, tb := range tabs {
+				ids[i] = tb.idx
+			}
+			panelTabKeys(a, c, ids, hp.drawerTab, pick)
 			for _, tb := range tabs {
 				on := hp.drawerTab == tb.idx
 				b := ui.ButtonBase(c.Key("hg-dtab:" + tb.key)).Column().Gap(4).AlignItems(ui.Center).FocusRing(false).Label(tl(tb.label))
@@ -3267,21 +3512,7 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 					}
 				})
 				if b.Clicked() {
-					hp.drawerTab = tb.idx
-					switch tb.idx {
-					case hgDrawerTabInfo:
-						if !hp.relatedLoaded && !hp.relatedLoading {
-							a.hgLoadPlayerRelated(hp)
-						}
-					case hgDrawerTabComments:
-						a.hgEnsureActiveComments(hp)
-					case hgDrawerTabDanmaku:
-						if !hp.dmLoaded && !hp.dmLoading {
-							if ep, ok := hp.currentEpisode(); ok {
-								a.hgLoadDanmaku(hp, ep, 0, "")
-							}
-						}
-					}
+					pick(tb.idx)
 				}
 			}
 		})
@@ -3328,9 +3559,12 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 				*group = 0
 			}
 			showGrid := false
-			if groups > 1 {
-				ui.Row(c.Key("hg-drawer-groups")).FillWidth().Wrap().Shrink(0).Gap(6).Children(func() {
+			if len(eps) > 1 {
+				ui.Row(c.Key("hg-drawer-groups")).FillWidth().Wrap().Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
 					for g := range groups {
+						if groups == 1 {
+							break
+						}
 						start := g * hgEpisodeGroupSize
 						end := min(len(eps), start+hgEpisodeGroupSize)
 						label := fmt.Sprintf("%d-%d", hgEpisodeNumber(eps, start), hgEpisodeNumber(eps, end-1))
@@ -3339,6 +3573,10 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 							showGrid = true
 							hp.picking = false
 						}
+					}
+					ui.Box(c).Grow(1)
+					if episodePickPill(c.Key("hg-drawer-pick")) { // of the season shown, #1430
+						a.hgPickEpisodes(favSeries, eps, hp.quality)
 					}
 				})
 			}
@@ -3387,7 +3625,7 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 					case active:
 						eb.Background(pal.accent)
 					case watched:
-						eb.Background(tvOKColor.Alpha(0.10)).Border(1, tvOKColor.Alpha(0.28))
+						watchedEpisodeFill(eb)
 					case eb.Hovered():
 						eb.Background(pal.hover).Border(1, pal.cardHoverBd)
 					default:
@@ -3399,7 +3637,7 @@ func (a *app) hgEpisodeDrawer(c *ui.Context, h *hgApp, hp *hgPlayer) {
 							tc = white
 						} else if watched {
 							tc = pal.muted
-							ui.Box(c).Absolute().Left(4).Bottom(4).Size(5, 5).Radius(3).Background(tvOKColor).PassThrough().Label(tl("看过"))
+							watchedEpisodeDot(c)
 						}
 						ui.Text(c, tl(epLabel)).FontSize(13).FontWeight(onOff(active || watched, 700, 500)).TextColor(tc).SingleLine()
 					})
@@ -3461,6 +3699,12 @@ func (a *app) hgDanmakuDrawerBody(c *ui.Context, hp *hgPlayer) {
 				action = onOff(hp.dmHasMore, "加载更多弹幕", "重新加载")
 			}
 			ui.Text(c, tl(msg)).FontSize(12.5).TextColor(pal.faint)
+			if !hp.dmLoading && hp.dmErr == "" && !hp.dmHasMore && hp.dmTotal > 0 {
+				// Every window is read: Hongguo counts this episode's 弹幕 but
+				// served this device none of them (#1018).
+				ui.Text(c, tl("红果只向每台设备下发部分精选弹幕，本集没有下发到这台设备的弹幕")).
+					FontSize(11.5).TextColor(pal.faint).TextAlign(ui.Center).Wrap()
+			}
 			if hasEp && action != "" && ui.Button(c.Key("hg-dm-retry"), tl(action)).Clicked() {
 				cursor := ""
 				if hp.dmHasMore || hp.dmErr != "" {
@@ -3488,6 +3732,7 @@ func (a *app) hgDanmakuDrawerBody(c *ui.Context, hp *hgPlayer) {
 
 	canMore := hasEp && hp.dmHasMore && !hp.dmLoading && hp.dmErr == ""
 	loadOnListEnd(&hp.dmList, canMore, more)
+	a.scrollables.addList(&hp.dmList)
 	ui.List(c.Key("hg-dm-list"), &hp.dmList, totalRows, func(row int) {
 		if row == nItems {
 			foot := ui.Row(c.Key("hg-dm-foot")).Padding(10, 14, 18, 14).Justify(ui.Center).AlignItems(ui.Center).Children(func() {

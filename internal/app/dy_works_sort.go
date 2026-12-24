@@ -73,7 +73,7 @@ func (a *app) setWorksSort(sh *sheet, hot bool) {
 	f := sh.author
 	if hot && (f.startCursor != 0 || f.seeking) {
 		oldest, _ := worksHeadBounds(f.headItems)
-		f = &sheetFeed{profile: f.profile, items: slices.Clone(f.headItems), next: a.feedPager(sh, sheetTabAuthor, oldest)}
+		f = &sheetFeed{of: f.of, profile: f.profile, items: slices.Clone(f.headItems), next: a.feedPager(sh, sheetTabAuthor, oldest)}
 		sh.author = f
 	}
 	f.order.rank(f.page, f.items, hot)
@@ -113,9 +113,13 @@ func (o *worksSort) controls(c *ui.Context, pad float32, n int, done bool, chang
 func (a *app) authorWorksHeader(c *ui.Context, p *page) {
 	o := &p.order
 	o.controls(c, 24, len(p.list), p.done, func(hot bool) {
+		if hot && p.worksAbove() {
+			a.worksFromNewest(p) // the most liked of the newest, as from anywhere else
+		}
 		o.rank(p, nil, hot)
 		p.gridList.ScrollTo(0, ui.Start)
 	})
+	a.worksAboveBar(c, p)
 	if !p.fetching && !p.done && p.msg == "" {
 		o.prefetch(c, len(p.list), func() { a.more(p) })
 	}

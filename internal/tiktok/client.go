@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/media"
 	ttsign "douyin/internal/sign/tiktok"
 )
 
@@ -142,13 +143,35 @@ func New() (*Client, error) {
 	c := &Client{baseURL: BaseURL}
 	tr := newTransport(c.proxyFor)
 	c.http = &http.Client{Timeout: 45 * time.Second, Transport: tr}
-	c.media = &http.Client{Transport: tr}
+	c.media = &http.Client{Transport: tr, CheckRedirect: keepTikTokCookie}
 	c.region.Store("US")
 	c.lang.Store("en")
 	if err := c.ReloadCookies(); err != nil && !errors.Is(err, os.ErrNotExist) && (errors.Is(err, ErrCookieStore) || !errors.Is(err, os.ErrPermission)) {
 		return c, err
 	}
 	return c, nil
+}
+
+// keepTikTokCookie follows up to 10 redirects, as Go does, and carries the
+// first request's Cookie to the next while every hop is a TikTok host and
+// the next goes over HTTPS. Go drops it on a hop to another host, and
+// www.tiktok.com's play address sends the player on to a CDN host, as
+// v16-webapp-prime.us.tiktok.com, that answers 403 without it (#1063).
+func keepTikTokCookie(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	ck := via[0].Header.Get("Cookie")
+	if ck == "" || req.URL.Scheme != "https" || !media.IsTikTokMediaHost(req.URL.Hostname()) {
+		return nil
+	}
+	for _, r := range via {
+		if !media.IsTikTokMediaHost(r.URL.Hostname()) {
+			return nil
+		}
+	}
+	req.Header.Set("Cookie", ck)
+	return nil
 }
 
 // SetBaseURLForTest overrides the API base URL in tests.
@@ -1355,10 +1378,13 @@ func (c *Client) SetFollowed(uid, secUID string, on bool) (int, error) {
 	if on {
 		typ = "1"
 	}
-	// As TikTok's web app sends it (postCommitFollowUser): from 18, channel Hot.
+	// As TikTok's web app sends it from a profile page (postCommitFollowUser,
+	// useFollowV2 false): from 18, channel Hot (0). Its /api/follow/ is only
+	// for accounts in the use_follow_v2 experiment (default v1); for the rest
+	// TikTok answers "request ghosted" and drops the follow (#1102).
 	q := fmt.Sprintf("user_id=%s&sec_user_id=%s&type=%s&action_type=%s&from=18&channel_id=0&from_pre=0&fromWeb=1",
 		url.QueryEscape(uid), url.QueryEscape(secUID), typ, typ)
-	b, err := c.call(http.MethodPost, "/api/follow/", q, "") // the web app's postCommitFollowUserV2
+	b, err := c.call(http.MethodPost, "/api/commit/follow/user/", q, "")
 	if err != nil {
 		return 0, err
 	}

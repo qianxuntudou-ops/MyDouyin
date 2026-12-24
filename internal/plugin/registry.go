@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -78,7 +80,7 @@ func (b *BaseInstance) ResolveLine(context.Context, string) (LineOption, error) 
 func (b *BaseInstance) ResolvePlayable(context.Context, string, string) (ResolvedStream, error) {
 	return ResolvedStream{}, ErrUnsupported
 }
-func (b *BaseInstance) Danmaku(context.Context, string) ([]DanmakuItem, error) {
+func (b *BaseInstance) Danmaku(context.Context, DanmakuRequest) ([]DanmakuItem, error) {
 	return nil, nil
 }
 func (b *BaseInstance) AISearch(context.Context, string, func(string)) (AISearchResult, error) {
@@ -106,7 +108,39 @@ var (
 	builtinOnce    sync.Once
 	builtinPlugins []builtinBundle
 	builtinInitErr error
+
+	builtinFactoriesMu sync.RWMutex
+	builtinFactories   = map[string]Factory{}
 )
+
+// RegisterBuiltinFactory registers a native Go Factory override for a plugin ID
+// (such as "comic"). When a plugin with that ID is instantiated via Registry or
+// LoadDir, the registered native factory is used instead of newScriptInstance.
+// Passing a nil factory removes any existing override for id.
+func RegisterBuiltinFactory(id string, f Factory) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	builtinFactoriesMu.Lock()
+	defer builtinFactoriesMu.Unlock()
+	if f == nil {
+		delete(builtinFactories, id)
+		return
+	}
+	builtinFactories[id] = f
+}
+
+func lookupBuiltinFactory(id string) (Factory, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, false
+	}
+	builtinFactoriesMu.RLock()
+	f, ok := builtinFactories[id]
+	builtinFactoriesMu.RUnlock()
+	return f, ok
+}
 
 // preinstalledBuiltins names embedded plugins that mount automatically on first
 // launch. Other directories under builtin/ (such as radio) serve as official
@@ -176,6 +210,33 @@ func readManifestFromFS(fsys fs.FS, builtin bool, sourceDir string) (Manifest, e
 			m.PNGBytes, _ = fs.ReadFile(fsys, clean)
 		}
 	}
+	for _, ch := range m.Channels {
+		for _, rawPath := range []string{ch.Icon, ch.ActiveIcon} {
+			p := strings.TrimSpace(rawPath)
+			if p == "" {
+				continue
+			}
+			clean, err := cleanPluginRelPath(p)
+			if err != nil || !strings.HasSuffix(strings.ToLower(clean), ".svg") {
+				continue
+			}
+			if _, exists := m.Icons[clean]; exists {
+				if clean != p {
+					m.Icons[p] = m.Icons[clean]
+				}
+				continue
+			}
+			if data, err := fs.ReadFile(fsys, clean); err == nil && len(data) > 0 {
+				if m.Icons == nil {
+					m.Icons = map[string][]byte{}
+				}
+				m.Icons[clean] = data
+				if clean != p {
+					m.Icons[p] = data
+				}
+			}
+		}
+	}
 	return m, nil
 }
 
@@ -205,6 +266,7 @@ type Registry struct {
 }
 
 func NewRegistry(opts RegistryOptions) (*Registry, error) {
+	opts.DevDirs = normalizeDevDirs(opts.DevDirs)
 	r := &Registry{
 		opts:    opts,
 		entries: map[string]registeredEntry{},
@@ -215,6 +277,34 @@ func NewRegistry(opts RegistryOptions) (*Registry, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+func cleanSingleDevDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(dir); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(dir)
+}
+
+func normalizeDevDirs(dirs []string) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(dirs))
+	out := make([]string, 0, len(dirs))
+	for _, raw := range dirs {
+		d := cleanSingleDevDir(raw)
+		if d == "" || seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	return out
 }
 
 func (r *Registry) RegisterCustom(m Manifest, f Factory) {
@@ -271,6 +361,9 @@ func (r *Registry) Reload() error {
 		builtinVersions[b.manifest.ID] = strings.TrimSpace(b.manifest.Version)
 		cp := b.compiled
 		add(b.manifest, func(m Manifest, cfg RuntimeConfig, h *HistoryStore) (Instance, error) {
+			if nf, ok := lookupBuiltinFactory(m.ID); ok {
+				return nf(m, cfg, h)
+			}
 			return newScriptInstance(m, cfg, h, cp)
 		})
 	}
@@ -290,8 +383,26 @@ func (r *Registry) Reload() error {
 				if bVer, isBuiltin := builtinVersions[m.ID]; isBuiltin && bVer != "" && strings.TrimSpace(m.Version) != "" && CompareVersions(bVer, m.Version) > 0 {
 					continue
 				}
+				if seedM, seedFS, ok := embeddedSeedPlugin(m.ID, pdir); ok &&
+					strings.TrimSpace(seedM.Version) != "" && strings.TrimSpace(m.Version) != "" &&
+					CompareVersions(seedM.Version, m.Version) > 0 {
+					add(seedM, func(m Manifest, cfg RuntimeConfig, h *HistoryStore) (Instance, error) {
+						if nf, ok := lookupBuiltinFactory(m.ID); ok {
+							return nf(m, cfg, h)
+						}
+						cp, err := compilePluginFS(m, seedFS)
+						if err != nil {
+							return nil, err
+						}
+						return newScriptInstance(m, cfg, h, cp)
+					})
+					continue
+				}
 				srcDir := pdir
 				add(m, func(m Manifest, cfg RuntimeConfig, h *HistoryStore) (Instance, error) {
+					if nf, ok := lookupBuiltinFactory(m.ID); ok {
+						return nf(m, cfg, h)
+					}
 					cp, err := compilePluginFS(m, os.DirFS(srcDir))
 					if err != nil {
 						return nil, err
@@ -311,9 +422,125 @@ func (r *Registry) Reload() error {
 		add(ce.manifest, ce.factory)
 	}
 
+	// DevDirs have highest precedence: they always override builtins,
+	// embedded seeds, PluginsDir, and custom registrations regardless of version.
+	for _, devDir := range normalizeDevDirs(r.opts.DevDirs) {
+		dirFS := os.DirFS(devDir)
+		m, err := readManifestFromFS(dirFS, false, devDir)
+		if err != nil || validatePluginID(m.ID) != nil {
+			continue
+		}
+		srcDir := devDir
+		add(m, func(m Manifest, cfg RuntimeConfig, h *HistoryStore) (Instance, error) {
+			cp, err := compilePluginFS(m, os.DirFS(srcDir))
+			if err != nil {
+				return nil, err
+			}
+			return newScriptInstance(m, cfg, h, cp)
+		})
+	}
+
 	r.order = nextOrder
 	r.entries = nextEntries
 	return nil
+}
+
+// DevDirs returns a copy of the configured local development plugin directories.
+func (r *Registry) DevDirs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.opts.DevDirs)
+}
+
+// SetDevDirs updates the registry's local development plugin directories and
+// reloads entries so dev plugins take immediate precedence over builtins and
+// installed seeds.
+func (r *Registry) SetDevDirs(dirs []string) error {
+	clean := normalizeDevDirs(dirs)
+	r.mu.Lock()
+	prevDev := make(map[string]bool, len(r.opts.DevDirs))
+	for _, d := range r.opts.DevDirs {
+		prevDev[d] = true
+	}
+	var toClose []Instance
+	for id, inst := range r.loaded {
+		if e, ok := r.entries[id]; ok && prevDev[e.manifest.SourceDir] {
+			toClose = append(toClose, inst)
+			delete(r.loaded, id)
+		}
+	}
+	r.opts.DevDirs = clean
+	r.mu.Unlock()
+
+	for _, inst := range toClose {
+		_ = inst.Close()
+	}
+	if err := r.Reload(); err != nil {
+		return err
+	}
+
+	if len(clean) > 0 {
+		newDev := make(map[string]bool, len(clean))
+		for _, d := range clean {
+			newDev[d] = true
+		}
+		r.mu.Lock()
+		var overridden []Instance
+		for id, inst := range r.loaded {
+			if e, ok := r.entries[id]; ok && newDev[e.manifest.SourceDir] {
+				overridden = append(overridden, inst)
+				delete(r.loaded, id)
+			}
+		}
+		r.mu.Unlock()
+		for _, inst := range overridden {
+			_ = inst.Close()
+		}
+	}
+	return nil
+}
+
+// ReloadPluginDir re-reads manifest.json and recompiles the TS/JS module graph
+// in memory before swapping the registry entry and closing any prior loaded
+// instance for that plugin ID. If reading or compiling fails, the existing
+// entry and running instance stay intact.
+func (r *Registry) ReloadPluginDir(dir string) (Manifest, error) {
+	dir = cleanSingleDevDir(dir)
+	if dir == "" {
+		return Manifest{}, errors.New("plugin: dev dir is empty")
+	}
+	dirFS := os.DirFS(dir)
+	m, err := readManifestFromFS(dirFS, false, dir)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("plugin dev reload %q: %w", dir, err)
+	}
+	if err := validatePluginID(m.ID); err != nil {
+		return Manifest{}, err
+	}
+	cp, err := compilePluginFS(m, dirFS)
+	if err != nil {
+		return Manifest{}, fmt.Errorf("plugin %s: compile failed: %w", m.ID, err)
+	}
+
+	r.mu.Lock()
+	entry := registeredEntry{
+		manifest: m,
+		factory: func(m Manifest, cfg RuntimeConfig, h *HistoryStore) (Instance, error) {
+			return newScriptInstance(m, cfg, h, cp)
+		},
+	}
+	if !slices.Contains(r.order, m.ID) {
+		r.order = append(r.order, m.ID)
+	}
+	r.entries[m.ID] = entry
+	prev := r.loaded[m.ID]
+	delete(r.loaded, m.ID)
+	r.mu.Unlock()
+
+	if prev != nil {
+		_ = prev.Close()
+	}
+	return m, nil
 }
 
 func (r *Registry) Manifests() []Manifest {
@@ -364,13 +591,7 @@ func (r *Registry) MatchOpen(text string) (pluginID, itemID, rawURL, searchQuery
 }
 
 func defaultDirectForManifest(m Manifest, proxyURL string) bool {
-	if strings.EqualFold(strings.TrimSpace(m.Network.ProxyPolicy), "direct") {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(m.Network.ProxyPolicy), "system") {
-		return false
-	}
-	return strings.TrimSpace(proxyURL) == ""
+	return m.DefaultDirect(proxyURL)
 }
 
 func (r *Registry) defaultRuntimeConfig(m Manifest) RuntimeConfig {
@@ -428,6 +649,40 @@ func (r *Registry) Loaded(id string) Instance {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.loaded[strings.TrimSpace(id)]
+}
+
+// IsConfiguredOrigin reports whether u matches a user-configured origin for
+// pluginID. If the plugin instance is already open it queries its live
+// OriginAuthorizer; otherwise, when the manifest enables AllowConfiguredOrigins,
+// it checks <ProfileDir>/<pluginID>-origins.json.
+func (r *Registry) IsConfiguredOrigin(pluginID string, u *url.URL) bool {
+	if r == nil || u == nil {
+		return false
+	}
+	id := strings.TrimSpace(pluginID)
+	if id == "" {
+		return false
+	}
+	r.mu.Lock()
+	inst := r.loaded[id]
+	entry, hasEntry := r.entries[id]
+	profileDir := strings.TrimSpace(r.opts.ProfileDir)
+	r.mu.Unlock()
+
+	if inst != nil {
+		if auth, ok := inst.(OriginAuthorizer); ok {
+			return auth.IsConfiguredOrigin(u)
+		}
+		return false
+	}
+	if !hasEntry || !entry.manifest.Network.AllowConfiguredOrigins || profileDir == "" {
+		return false
+	}
+	origin, err := normalizeOriginURL(u)
+	if err != nil {
+		return false
+	}
+	return slices.Contains(readPersistedOrigins(profileDir, id), origin)
 }
 
 func (r *Registry) NewInstance(id string, cfg RuntimeConfig) (Instance, error) {
@@ -621,6 +876,24 @@ func writeUninstalledSet(path string, set map[string]bool) error {
 	return writeFileAtomic0600(path, raw)
 }
 
+// embeddedSeedPlugin loads an embedded builtin/<id> manifest and FS for any
+// official seed plugin (preinstalled or on-demand market seed).
+func embeddedSeedPlugin(id, sourceDir string) (Manifest, fs.FS, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" || validatePluginID(id) != nil {
+		return Manifest{}, nil, false
+	}
+	sub, err := fs.Sub(builtinFS, "builtin/"+id)
+	if err != nil {
+		return Manifest{}, nil, false
+	}
+	m, err := readManifestFromFS(sub, false, sourceDir)
+	if err != nil {
+		return Manifest{}, nil, false
+	}
+	return m, sub, true
+}
+
 // BuiltinBundle exports an embedded seed plugin as an installable Bundle.
 func BuiltinBundle(id string) (Bundle, bool) {
 	id = strings.TrimSpace(id)
@@ -748,6 +1021,19 @@ func (r *Registry) SetProxy(proxyURL string) error {
 	return firstErr
 }
 
+// NetworkChanged tells the open plugins that connections made so far may be
+// dead: the app was suspended, or the device's network, VPN or proxy changed.
+func (r *Registry) NetworkChanged() {
+	r.mu.Lock()
+	loaded := slices.Collect(maps.Values(r.loaded))
+	r.mu.Unlock()
+	for _, inst := range loaded {
+		if n, ok := inst.(interface{ networkChanged() }); ok {
+			n.networkChanged()
+		}
+	}
+}
+
 func (r *Registry) Close() error {
 	r.mu.Lock()
 	loaded := r.loaded
@@ -782,6 +1068,9 @@ func LoadDir(dir string, cfg RuntimeConfig) (Instance, error) {
 	h, err := NewHistoryStore(histPath)
 	if err != nil {
 		h, _ = NewHistoryStore("")
+	}
+	if nf, ok := lookupBuiltinFactory(m.ID); ok {
+		return nf(m, cfg, h)
 	}
 	return newScriptInstance(m, cfg, h, cp)
 }

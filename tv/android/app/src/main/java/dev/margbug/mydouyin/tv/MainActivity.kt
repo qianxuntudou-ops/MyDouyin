@@ -42,10 +42,12 @@ import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.ShortPhase
 import dev.margbug.mydouyin.tv.remote.UiIntent
+import dev.margbug.mydouyin.tv.ui.ApkInstall
 import dev.margbug.mydouyin.tv.ui.AppRoot
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.InterfaceMode
 import dev.margbug.mydouyin.tv.ui.LocalFillsScreen
+import dev.margbug.mydouyin.tv.ui.LocalInMultiWindow
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.Page
 import dev.margbug.mydouyin.tv.ui.detectIsTvDevice
@@ -60,6 +62,7 @@ class MainActivity : ComponentActivity() {
     private var detectedTv by mutableStateOf(false)
     private val isTv: Boolean get() = vm.interfaceMode.isTv(detectedTv)
     private var orientation by mutableIntStateOf(Configuration.ORIENTATION_UNDEFINED)
+    private var inMultiWindow by mutableStateOf(false)
 
     /** A layer asked to hide the system bars without rotating (portrait full-screen vertical video). */
     private val fillsScreen = mutableStateOf(false)
@@ -87,6 +90,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         detectedTv = detectIsTvDevice(this)
         orientation = resources.configuration.orientation
+        syncMultiWindow()
         if (savedInstanceState == null) openDeepLink(intent)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (isTv) {
@@ -113,10 +117,11 @@ class MainActivity : ComponentActivity() {
             }
             val appDark = vm.themeMode.isDark(isSystemInDarkTheme())
             val inDarkPlayer = isPlayerRemoteState(vm.remote)
-            LaunchedEffect(isTv, vm.touchOrientation, inDarkPlayer) {
+            LaunchedEffect(isTv, vm.touchOrientation, inDarkPlayer, inMultiWindow) {
                 val target = when {
                     isTv -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-                    inDarkPlayer -> return@LaunchedEffect // TouchPlayerHeader owns per-video rotation.
+                    // TouchPlayerHeader owns per-video rotation, except in a shared window (#969).
+                    inDarkPlayer && !inMultiWindow -> return@LaunchedEffect
                     else -> vm.touchOrientation.baseActivityOrientation()
                 }
                 if (requestedOrientation != target) requestedOrientation = target
@@ -125,8 +130,9 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(isTv) { if (!isTv) enterTouchWindow() }
             val systemBarsDark = appDark || inDarkPlayer
             val hideSystemBars = shouldHideTouchSystemBars(isTv, orientation, vm.remote, fillsScreen.value)
-            LaunchedEffect(isTv, appDark, systemBarsDark, hideSystemBars) {
-                applyWindowAppearance(appDark, systemBarsDark, hideSystemBars)
+            val hideStatusBar = shouldHideTouchStatusBar(isTv, vm.phoneOverlay.appearance.statusBarHidden, vm.phoneOverlay.feedOnScreen)
+            LaunchedEffect(isTv, appDark, systemBarsDark, hideSystemBars, hideStatusBar) {
+                applyWindowAppearance(appDark, systemBarsDark, hideSystemBars, hideStatusBar)
             }
             val session = vm.playback.session
             val eligible = pip.supported && isPipEligibleLongPlayer(isTv, vm.remote, session?.source, vm.playback.isPlaying, pip.blocked)
@@ -137,7 +143,10 @@ class MainActivity : ComponentActivity() {
                     runCatching { setPictureInPictureParams(pipParams(eligible)) }
                 }
             }
-            CompositionLocalProvider(LocalIsTv provides isTv, LocalFillsScreen provides fillsScreen, LocalPipController provides pip) {
+            CompositionLocalProvider(
+                LocalIsTv provides isTv, LocalFillsScreen provides fillsScreen, LocalPipController provides pip,
+                LocalInMultiWindow provides inMultiWindow,
+            ) {
                 BackHandler {
                     vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN))
                     vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.UP))
@@ -184,13 +193,14 @@ class MainActivity : ComponentActivity() {
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     }
 
-    private fun applyWindowAppearance(appDark: Boolean, systemBarsDark: Boolean, hideSystemBars: Boolean) {
+    private fun applyWindowAppearance(appDark: Boolean, systemBarsDark: Boolean, hideSystemBars: Boolean, hideStatusBar: Boolean) {
         window.decorView.setBackgroundColor(if (appDark) Color.BLACK else 0xFFF5F7FB.toInt())
         if (!isTv) {
             applyTouchSystemBars(
                 controller = WindowCompat.getInsetsController(window, window.decorView),
                 hideSystemBars = hideSystemBars,
                 systemBarsDark = systemBarsDark,
+                hideStatusBar = hideStatusBar,
             )
         }
     }
@@ -201,7 +211,8 @@ class MainActivity : ComponentActivity() {
         val appDark = vm.themeMode.isDark(systemDark)
         val systemBarsDark = appDark || isPlayerRemoteState(vm.remote)
         val hideSystemBars = shouldHideTouchSystemBars(isTv, config.orientation, vm.remote, fillsScreen.value)
-        applyWindowAppearance(appDark, systemBarsDark, hideSystemBars)
+        val hideStatusBar = shouldHideTouchStatusBar(isTv, vm.phoneOverlay.appearance.statusBarHidden, vm.phoneOverlay.feedOnScreen)
+        applyWindowAppearance(appDark, systemBarsDark, hideSystemBars, hideStatusBar)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -216,7 +227,18 @@ class MainActivity : ComponentActivity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        syncMultiWindow()
         syncTouchSystemBars(newConfig)
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        syncMultiWindow()
+    }
+
+    /** Split screen or a floating window; PiP keeps the player's orientation for when it expands again. */
+    private fun syncMultiWindow() {
+        inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode && !isInPictureInPictureMode
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -251,7 +273,7 @@ class MainActivity : ComponentActivity() {
         if (!isTv && event.action == KeyEvent.ACTION_DOWN && isTvPromotionKey(code)) {
             detectedTv = true
         }
-        if (!isTv && (code == KeyEvent.KEYCODE_BACK || vm.page == Page.SEARCH && event.isPrintingKey)) {
+        if (!isTv && code == KeyEvent.KEYCODE_BACK || typesIntoSearch(isTv, vm.page == Page.SEARCH, vm.searchFieldFocused, event.isPrintingKey)) {
             return super.dispatchKeyEvent(event)
         }
         if (code in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9) {
@@ -285,6 +307,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         vm.onStart()
+        // An installer screen an off-screen update could not open opens now (#1065).
+        ApkInstall.onAppForeground(this)
     }
 
     override fun onResume() {
@@ -323,11 +347,13 @@ class MainActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         pip.inPip = isInPictureInPictureMode
+        syncMultiWindow()
     }
 
     override fun onStop() {
         // Free video MediaCodec decoders on TV SoCs; pure-audio Ximalaya stays alive in PlaybackController (#463).
         vm.onStop()
+        ApkInstall.onAppBackground()
         super.onStop()
     }
 
@@ -423,6 +449,13 @@ internal fun shouldHideTouchSystemBars(
     fillsScreen: Boolean = false,
 ): Boolean = !isTv && (fillsScreen || orientation == Configuration.ORIENTATION_LANDSCAPE && isPlayerRemoteState(remote))
 
+/**
+ * 隐藏手机状态栏 (#1120): the status bar alone goes while a swipe feed is on top; anywhere else it comes back, so
+ * the setting never hides the clock over settings or lists. TV keeps its fullscreen theme.
+ */
+internal fun shouldHideTouchStatusBar(isTv: Boolean, statusBarHidden: Boolean, feedOnScreen: Boolean): Boolean =
+    !isTv && statusBarHidden && feedOnScreen
+
 /** Where a `mydouyin://` link opens. */
 sealed interface DeepLink {
     data class ModeTab(val mode: Mode) : DeepLink
@@ -448,12 +481,17 @@ internal fun applyTouchSystemBars(
     controller: WindowInsetsControllerCompat,
     hideSystemBars: Boolean,
     systemBarsDark: Boolean,
+    hideStatusBar: Boolean = false,
 ) {
     controller.isAppearanceLightStatusBars = !systemBarsDark
     controller.isAppearanceLightNavigationBars = !systemBarsDark
     if (hideSystemBars) {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+    } else if (hideStatusBar) {
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.show(WindowInsetsCompat.Type.navigationBars())
+        controller.hide(WindowInsetsCompat.Type.statusBars())
     } else {
         controller.show(WindowInsetsCompat.Type.systemBars())
     }
@@ -463,6 +501,14 @@ internal fun shouldRestoreTouchMode(hasTouchscreen: Boolean, action: Int, source
     hasTouchscreen && action == MotionEvent.ACTION_DOWN &&
         (source and InputDevice.SOURCE_TOUCHSCREEN == InputDevice.SOURCE_TOUCHSCREEN ||
             tool == MotionEvent.TOOL_TYPE_FINGER || tool == MotionEvent.TOOL_TYPE_STYLUS)
+
+/**
+ * A printing key goes to the search box before the remote's meaning of it (digits for T9, space for
+ * play): on a phone always, on TV while the box has focus, so a Bluetooth keyboard or an input method
+ * sending key events types there (#1203).
+ */
+internal fun typesIntoSearch(isTv: Boolean, onSearchPage: Boolean, searchFieldFocused: Boolean, printing: Boolean): Boolean =
+    printing && onSearchPage && (!isTv || searchFieldFocused)
 
 /** Hardware remote / D-pad keys that promote an undetected AOSP TV box into TV focus mode. */
 internal fun isTvPromotionKey(code: Int): Boolean = when (code) {

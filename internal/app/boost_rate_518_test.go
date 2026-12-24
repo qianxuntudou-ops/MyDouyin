@@ -33,14 +33,15 @@ func TestBoostRateDefaultAndPersistence(t *testing.T) {
 	tt := newTester(a)
 	tt.Frame()
 
-	for _, tc := range []struct {
+	type boostCase struct {
 		label string
 		want  float64
-	}{
-		{"1.5x", 1.5},
-		{"3x", 3},
-		{"4x", 4},
-	} {
+	}
+	cases := []boostCase{{"1.5x", 1.5}, {"3x", 3}}
+	if maxSpeed >= 4 { // no 4x on Windows (#1043)
+		cases = append(cases, boostCase{"4x", 4})
+	}
+	for _, tc := range cases {
 		tvClickScrolled(t, a, tt, tc.label)
 		tt.Frame()
 		if got := a.boostRateValue(); got != tc.want {
@@ -194,6 +195,8 @@ func TestBoostRateBilibiliHoldAndRelease(t *testing.T) {
 	if bp == nil {
 		t.Fatal("expected active biliPlayer")
 	}
+	// The stream opens after the page: a player set before would be replaced.
+	waitUntil(t, a, tt, "video ready", func() bool { return bp.pl.vp != nil && !bp.loading })
 	vp := &fakeHGVideoPlayer{dur: time.Minute}
 	bp.pl.vp = vp
 

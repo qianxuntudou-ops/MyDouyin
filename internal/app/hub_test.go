@@ -26,6 +26,35 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// stubOfflineServices fills nil mode-service factories with offline test fakes
+// so tests switching modes or running Hub search do not hit live servers.
+func stubOfflineServices(a *app) {
+	if a.newHGService == nil {
+		a.newHGService = func(hg.Config) (hg.Service, error) { return &fakeHGService{}, nil }
+	}
+	if a.newBiliService == nil {
+		a.newBiliService = func(bili.Config) bili.Service { return &stubBiliService{} }
+	}
+	if a.newYTService == nil {
+		a.newYTService = func(yt.Config) yt.Service { return &stubYTService{} }
+	}
+	if a.newRRService == nil {
+		a.newRRService = func(rr.Config) rr.Service { return &stubRRService{} }
+	}
+	if a.newTVService == nil {
+		a.newTVService = func(tvbox.Config) tvbox.Service { return &fakeTVService{} }
+	}
+	if a.newFQService == nil {
+		a.newFQService = newOfflineFQService
+	}
+	if a.newXMService == nil {
+		a.newXMService = func(xm.Config) xm.Service { return newFakeXMService() }
+	}
+	if a.newLiveService == nil {
+		a.newLiveService = func(livehub.Config, *livehub.Hub) liveService { return newStubLiveBackend() }
+	}
+}
+
 func newHubApp(t *testing.T) *app {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
@@ -36,14 +65,7 @@ func newHubApp(t *testing.T) *app {
 	a.loadSettings(file)
 	a.openHubLog()
 	a.posted = make(chan func(), 64)
-	a.newHGService = func(hg.Config) (hg.Service, error) { return &fakeHGService{}, nil }
-	a.newBiliService = func(bili.Config) bili.Service { return &stubBiliService{} }
-	a.newYTService = func(yt.Config) yt.Service { return &stubYTService{} }
-	a.newRRService = func(rr.Config) rr.Service { return &stubRRService{} }
-	a.newTVService = func(tvbox.Config) tvbox.Service { return &fakeTVService{} }
-	a.newFQService = newOfflineFQService
-	a.newXMService = func(xm.Config) xm.Service { return newFakeXMService() }
-	a.newLiveService = func(livehub.Config, *livehub.Hub) liveService { return newStubLiveBackend() }
+	stubOfflineServices(a)
 	registerFakeDPPlugin(a)
 	tt, err := tiktok.New()
 	if err != nil {
@@ -53,6 +75,12 @@ func newHubApp(t *testing.T) *app {
 		t.Fatal(err)
 	}
 	a.tt = tt
+	t.Cleanup(func() {
+		stopSettingsSave(a)
+		if a.hub != nil {
+			_ = a.hub.Flush()
+		}
+	})
 	return a
 }
 
@@ -62,7 +90,7 @@ func drainPost(t *testing.T, a *app) {
 	select {
 	case fn := <-a.posted:
 		fn()
-	case <-time.After(2 * time.Second):
+	case <-time.After(giveUp):
 		t.Fatal("nothing posted back")
 	}
 }
@@ -183,7 +211,7 @@ func TestHubHongguoNewerPhoneProgressAndRemoval(t *testing.T) {
 		Position: 55 * time.Second, Duration: 90 * time.Second, UpdatedAt: time.Now().Add(-time.Hour)}
 	phone := local
 	phone.Series.CoverURL = "https://img.example/7203"
-	// A deliberate rewind well outside the stale-upload grace period.
+	// Watched there last but not as far: it does not take the series back (#1026).
 	phone.Position, phone.UpdatedAt = 15*time.Second, time.Now().Add(-time.Minute)
 	acct := &fakeHGAccount{loggedIn: true, account: hg.Account{BizUserID: "1"}, hist: []hg.CloudProgress{phone}}
 	a.newHGAccount = func(hg.Service) hgAccountAPI { return acct }
@@ -193,8 +221,8 @@ func TestHubHongguoNewerPhoneProgressAndRemoval(t *testing.T) {
 	a.hub.Record(hgHubItem(h.hist.Recent()[0]))
 	a.openHubHistory()
 	drain(t, a, func() bool { return !a.hubUI.loading })
-	if got := a.hubUI.items; len(got) != 1 || got[0].Progress != phone.Position || !got[0].WatchedAt.Equal(phone.UpdatedAt) || got[0].Cover != phone.Series.CoverURL {
-		t.Fatalf("phone rewind lost to older desktop checkpoint: %+v", got)
+	if got := a.hubUI.items; len(got) != 1 || got[0].Progress != local.Position || !got[0].WatchedAt.Equal(phone.UpdatedAt) || got[0].Cover != phone.Series.CoverURL {
+		t.Fatalf("phone's newer, earlier record took the desktop back: %+v", got)
 	}
 	a.hgRemoveHistory(local.Series.ID, true)
 	if len(a.hubUI.items) != 0 {

@@ -30,11 +30,11 @@ func clampLiveDelaySec(sec int) int {
 }
 
 func liveRoomDelayKey(p livepkg.Platform, roomID string) string {
-	rid := strings.ToLower(strings.TrimSpace(roomID))
+	rid := strings.TrimSpace(roomID)
 	if !livepkg.IsLivePlatform(p) || rid == "" {
 		return ""
 	}
-	return strings.ToLower(string(p)) + ":" + rid
+	return livepkg.ChannelDedupKey(livepkg.Channel{Platform: p, RoomID: rid})
 }
 
 func normalizeLiveRoomDelays(in map[string]int) map[string]int {
@@ -44,6 +44,9 @@ func normalizeLiveRoomDelays(in map[string]int) map[string]int {
 	var out map[string]int
 	for k, v := range in {
 		cleanKey := strings.ToLower(strings.TrimSpace(k))
+		if platform, roomID, ok := strings.Cut(strings.TrimSpace(k), ":"); ok && strings.EqualFold(platform, string(livepkg.PlatformYouTube)) {
+			cleanKey = liveRoomDelayKey(livepkg.PlatformYouTube, roomID)
+		}
 		sec := clampLiveDelaySec(v)
 		if cleanKey == "" || sec == 0 {
 			continue
@@ -227,7 +230,7 @@ func (a *app) liveCellDelayMenu(c *ui.Context, l *liveApp, cell *liveCell, paneK
 		cell.menuOpen = onOff(cell.menuOpen == "delay", "", "delay")
 	}
 	open := cell.menuOpen == "delay"
-	barMenu(c, paneKey+"-delay-menu", btn, &open, 212, func() {
+	a.barMenu(c, paneKey+"-delay-menu", btn, &open, 212, func() {
 		ui.Row(c.Key(paneKey+"-delay-head")).Padding(2, 4).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, tl("播放延迟")).FontSize(12).FontWeight(700).TextColor(white).Grow(1)
 			valTxt := "实时"

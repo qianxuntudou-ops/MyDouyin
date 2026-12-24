@@ -52,12 +52,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.isPrimaryPressed
@@ -74,6 +76,7 @@ import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
@@ -82,10 +85,12 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.LocalPipController
 import dev.margbug.mydouyin.tv.core.Chapter
 import dev.margbug.mydouyin.tv.core.TapToPause
 import dev.margbug.mydouyin.tv.core.VideoScaleMode
 import dev.margbug.mydouyin.tv.ui.DeviceStatus
+import dev.margbug.mydouyin.tv.ui.LocalInMultiWindow
 import dev.margbug.mydouyin.tv.ui.rememberDeviceStatus
 import dev.margbug.mydouyin.tv.ui.TouchScreenOrientation
 import dev.margbug.mydouyin.tv.ui.formatTime
@@ -114,6 +119,10 @@ internal fun VideoScaleMode.videoScalingMode(): Int = when (this) {
     VideoScaleMode.CROP_ZOOM -> C.VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING
     else -> C.VIDEO_SCALING_MODE_SCALE_TO_FIT
 }
+
+/** How a touch feed shows a video under this setting: 铺满裁剪 is for portrait ones, and cuts most of a landscape one away (#1461). */
+internal fun VideoScaleMode.forVideo(landscape: Boolean): VideoScaleMode =
+    if (this == VideoScaleMode.CROP_ZOOM && landscape) VideoScaleMode.FIT_CENTER else this
 
 internal fun VideoScaleMode.coverContentScale(): ContentScale = when (this) {
     VideoScaleMode.FIT_CENTER, VideoScaleMode.FIT_TOP -> ContentScale.Fit
@@ -204,9 +213,28 @@ internal fun TouchPlayerSurface(
             if (view.resizeMode != targetResizeMode) view.resizeMode = targetResizeMode
             view.setKeepContentOnPlayerReset(keepContentOnReset)
             if (view.player !== pb.player) view.player = pb.player
-            pb.player?.let { if (it.videoScalingMode != targetScaling) it.videoScalingMode = targetScaling }
+            pb.videoScaling = targetScaling
         },
     )
+}
+
+/** What the landscape feed's 竖屏 pill and progress line take at the bottom. */
+private val LANDSCAPE_CONTROLS_HEIGHT = 56.dp
+
+/** Two caption lines, the second a translation. */
+private val CAPTION_HEIGHT = 64.dp
+
+/**
+ * The part of a touch feed's full-screen stage danmaku may fly in, which 显示区域 then takes its share of.
+ * Upright that is all below [header]. In landscape it ends above the controls, or above the captions
+ * [captionInset] from the bottom, so 全屏 fills the height without covering either (#1458).
+ */
+@Composable
+internal fun Modifier.touchDanmakuArea(header: Dp = 0.dp, captionInset: Dp? = null): Modifier {
+    val top = windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).padding(top = header)
+    if (LocalConfiguration.current.orientation != Configuration.ORIENTATION_LANDSCAPE) return top
+    return top.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+        .padding(bottom = captionInset?.plus(CAPTION_HEIGHT) ?: LANDSCAPE_CONTROLS_HEIGHT)
 }
 
 internal const val TOUCH_STATUS_BAR_SCRIM_TAG = "touch_status_bar_scrim"
@@ -224,9 +252,12 @@ internal fun touchPlayerOrientation(
     original: Int,
     autoLandscape: Boolean = true,
     orientationPref: TouchScreenOrientation = TouchScreenOrientation.AUTO,
+    /** The feed already turned to landscape and stays there for the next video, whatever its shape (#1402). */
+    holdLandscape: Boolean = false,
 ): Int? = when {
     manualLandscape == true -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     manualLandscape == false -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+    holdLandscape -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
     orientationPref != TouchScreenOrientation.AUTO -> orientationPref.baseActivityOrientation()
     !autoLandscape || smallestWidthDp !in 1..599 -> original
     measuredAspect == null -> null // Keep the current orientation while resolving the next item.
@@ -238,18 +269,25 @@ internal fun touchPlayerOrientation(
  * Drives the activity's orientation while a touch player shows and gives the user's base back when
  * it leaves. With [autoLandscape] a landscape video turns the phone on entry (the short feed); the
  * phone long player passes false, opening in portrait and turning only for its fullscreen button
- * ([PlaybackController.manualLandscape]).
+ * ([PlaybackController.manualLandscape]). With [staysLandscape] a feed turned to landscape, by hand or for a wide
+ * video, stays there from swipe to swipe until 竖屏 or the way out (#1402).
+ *
+ * In a shared window ([LocalInMultiWindow]) it requests nothing: each request reshapes a floating window,
+ * which re-hosts this player, whose leave-and-enter writes portrait then landscape again, forever (#969).
  */
 @Composable
 internal fun TouchPlayerOrientation(
     pb: PlaybackController,
     autoLandscape: Boolean,
     orientationPref: TouchScreenOrientation,
+    staysLandscape: Boolean = false,
 ) {
     val activity = LocalActivity.current
     val config = LocalConfiguration.current
+    val multiWindow = LocalInMultiWindow.current
     var original by remember(activity) { mutableStateOf<Int?>(null) }
     val currentPref by rememberUpdatedState(orientationPref)
+    val currentMultiWindow by rememberUpdatedState(multiWindow)
     DisposableEffect(activity) {
         // Returning to AUTO must not retain a fixed orientation captured on entry.
         val autoOrientation = when (orientationPref) {
@@ -259,14 +297,15 @@ internal fun TouchPlayerOrientation(
         original = autoOrientation
         onDispose {
             val restore = if (currentPref == TouchScreenOrientation.AUTO) autoOrientation else currentPref.baseActivityOrientation()
-            if (activity != null && restore != null && activity.requestedOrientation != restore) {
+            if (activity != null && restore != null && !currentMultiWindow && activity.requestedOrientation != restore) {
                 activity.requestedOrientation = restore
             }
         }
     }
-    val target = original?.let {
+    val target = original?.takeUnless { multiWindow }?.let {
         touchPlayerOrientation(
             config.smallestScreenWidthDp, pb.measuredAspect, pb.manualLandscape, it, autoLandscape, orientationPref,
+            holdLandscape = staysLandscape && activity?.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
         )
     }
     LaunchedEffect(activity, target) {
@@ -284,14 +323,18 @@ internal fun TouchPlayerHeader(
     modifier: Modifier,
     autoLandscape: Boolean = true,
     orientationPref: TouchScreenOrientation = TouchScreenOrientation.AUTO,
+    staysLandscape: Boolean = false,
+    onFullScreen: (() -> Unit)? = null,
+    onPip: (() -> Unit)? = null,
     onBack: () -> Unit,
 ) {
     val activity = LocalActivity.current
     val config = LocalConfiguration.current
-    TouchPlayerOrientation(pb, autoLandscape, orientationPref)
+    val multiWindow = LocalInMultiWindow.current
+    TouchPlayerOrientation(pb, autoLandscape, orientationPref, staysLandscape)
     val landscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
     if (!visible) {
-        if (shouldShowTouchStatusBarScrim(landscape)) {
+        if (shouldShowTouchStatusBarScrim(landscape) && LocalPipController.current?.inPip != true) {
             Box(
                 modifier.fillMaxWidth()
                     .testTag(TOUCH_STATUS_BAR_SCRIM_TAG)
@@ -323,15 +366,32 @@ internal fun TouchPlayerHeader(
                 color = Color.White, maxLines = 1, modifier = Modifier.testTag(PLAYER_STATUS_TAG),
             )
         }
-        if (activity != null) {
-            HeaderChip(if (landscape) "竖屏" else "横屏") {
-                pb.manualLandscape = !landscape
-            }
+        if (onPip != null && !multiWindow) PipButton(onPip)
+        if (multiWindow) {
+            // A floating window cannot turn: 全屏 fills it with the picture instead (#969).
+            onFullScreen?.let { HeaderChip("全屏", it) }
+        } else if (activity != null) {
+            HeaderChip(if (landscape) "竖屏" else "横屏") { pb.turnLandscape(!landscape) }
         }
     }
 }
 
 internal const val PLAYER_STATUS_TAG = "player_status"
+
+/** A rounded window with a smaller one in its corner, the platform's picture-in-picture glyph. */
+@Composable
+internal fun PipButton(onClick: () -> Unit) {
+    Box(
+        Modifier.size(40.dp).clip(CircleShape).clickable(onClick = onClick).semantics { contentDescription = "画中画" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(20.dp)) {
+            val stroke = 1.8.dp.toPx()
+            drawRoundRect(Color.White, topLeft = Offset(stroke / 2, size.height * 0.15f), size = Size(size.width - stroke, size.height * 0.7f), cornerRadius = CornerRadius(3.dp.toPx()), style = Stroke(stroke))
+            drawRoundRect(Color.White, topLeft = Offset(size.width * 0.5f, size.height * 0.48f), size = Size(size.width * 0.36f, size.height * 0.26f), cornerRadius = CornerRadius(1.5.dp.toPx()))
+        }
+    }
+}
 
 /** "21:05 · 电量 85%", or 充电中 while charging; the clock alone when the battery is unknown. */
 internal fun playerStatusText(s: DeviceStatus): String = buildString {
@@ -543,6 +603,13 @@ internal fun BoxScope.TouchLockLayer(lock: TouchLock, controlsShown: Boolean, on
     }
 }
 
+/** What a horizontal drag moves, by its distance so far in px; [release] with the whole of it, 0 when it was cut short. */
+internal interface SidewaysPan {
+    fun begin()
+    fun moveTo(dx: Float)
+    fun release(dx: Float)
+}
+
 /** A swipe up of [thresholdPx] or more is the next item (+1), down the one before (-1). */
 internal fun swipeStep(dragPx: Float, thresholdPx: Float): Int? = when {
     dragPx <= -thresholdPx -> 1
@@ -553,22 +620,35 @@ internal fun swipeStep(dragPx: Float, thresholdPx: Float): Int? = when {
 internal const val SHORT_SLIDE_MS = 280
 
 /**
- * The vertical feed's slide between cards (#792). One player surface stays bound, so the stage itself moves: it
- * follows the finger with the neighbor card's cover in the gap, and after any one-card step (swipe, key, autoplay)
+ * Where the vertical stage is: page [index] of a list whose page at any index is [keyAt], with [key] the one on
+ * screen. A feed's pages are its queue's cards; a drama played on its own pages through its episodes (#1069).
+ */
+internal class SlidePage(val index: Int, val key: Any?, val keyAt: (Int) -> Any?)
+
+/** The queue's cards as pages. */
+internal fun PlaybackQueue.slidePage(): SlidePage = SlidePage(index, current) { cards.getOrNull(it) }
+
+/**
+ * The vertical feed's slide between pages (#792). One player surface stays bound, so the stage itself moves: it
+ * follows the finger with the neighbor page in the gap, and after any one-page step (swipe, key, autoplay)
  * the new stage slides in from the side it came from. The step is never held back for the animation, so the next
  * video starts loading the moment the finger lifts.
  */
 @Stable
 internal class ShortSlide(
     private val scope: CoroutineScope,
-    private val queue: () -> PlaybackQueue?,
-    /** Whether a step that way lands on another card of the queue, not on an episode or past the end. */
+    private val page: () -> SlidePage?,
+    /** Whether a step that way lands on another page, not past the end. */
     private val slidesTo: (Int) -> Boolean,
 ) {
     private val settled = Animatable(0f)
     private var drag by mutableFloatStateOf(0f)
     private var shownIndex = -1
-    private var shownCard: Any? = null
+    private var shownKey: Any? = null
+
+    /** The key of the page the stage last slid in to, null once a change of page landed in place. */
+    var slidIn by mutableStateOf<Any?>(null)
+        private set
 
     /** The stage's height in px, the distance of one card. */
     var height = 0f
@@ -591,21 +671,26 @@ internal class ShortSlide(
         }
     }
 
-    /** Slides the new card in after a one-card step; another change of card (a new list) lands at once. */
-    suspend fun follow(): Boolean {
-        val q = queue()
-        val index = q?.index ?: -1
-        val card = q?.current
-        if (index == shownIndex && card === shownCard) return false
-        val wasShown = shownCard != null
-        val d = if (q != null && q.cards.getOrNull(shownIndex) === shownCard) index - shownIndex else 0
+    /**
+     * Slides the new page in after a one-page step; another change of page (a new list), or any change when not
+     * [animate], lands at once.
+     */
+    suspend fun follow(animate: Boolean = true): Boolean {
+        val p = page()
+        val index = p?.index ?: -1
+        val key = p?.key
+        if (index == shownIndex && key == shownKey) return false
+        val wasShown = shownKey != null
+        val d = if (p != null && shownKey != null && p.keyAt(shownIndex) == shownKey) index - shownIndex else 0
         shownIndex = index
-        shownCard = card
+        shownKey = key
         if (!wasShown) return false
-        if (abs(d) != 1) {
+        if (!animate || abs(d) != 1) {
+            slidIn = null
             settled.snapTo(0f)
             return true
         }
+        slidIn = key
         settled.snapTo((settled.value + d * height).coerceIn(-height, height))
         settled.animateTo(0f, tween(SHORT_SLIDE_MS, easing = FastOutSlowInEasing))
         return true
@@ -616,25 +701,113 @@ internal class ShortSlide(
     }
 }
 
-internal fun stageSeekTarget(startMs: Long, durationMs: Long, width: Int, dx: Float): Long {
+internal fun stageSeekDeltaMs(durationMs: Long, width: Int, dx: Float): Long {
     val spanMs = minOf(durationMs, 60_000L)
-    return (startMs + (dx / width.coerceAtLeast(1) * spanMs).roundToLong()).coerceIn(0L, durationMs)
+    return (dx / width.coerceAtLeast(1) * spanMs).roundToLong()
 }
 
-private data class SeekPreview(val startMs: Long, val targetMs: Long, val durationMs: Long)
+internal fun stageSeekTarget(startMs: Long, durationMs: Long, width: Int, dx: Float): Long =
+    (startMs + stageSeekDeltaMs(durationMs, width, dx)).coerceIn(0L, durationMs)
+
+/** Target position when rewinding [overflowMs] backward from the end of an episode [durationMs] long (#1258). */
+internal fun tailSeekPositionMs(durationMs: Long, overflowMs: Long): Long =
+    (durationMs - overflowMs.coerceAtLeast(0L)).coerceIn(0L, durationMs.coerceAtLeast(0L))
+
+internal data class StageSeekPreview(
+    val startMs: Long,
+    val targetMs: Long,
+    val durationMs: Long,
+    /** Positive milliseconds past 00:00 into the previous episode's tail, or 0 within the current episode. */
+    val previousEpisodeOverflowMs: Long = 0L,
+    /** 1-based number of the previous episode when [previousEpisodeOverflowMs] > 0. */
+    val previousEpisodeNumber: Int = 0,
+    /** Known duration of the previous episode in ms, or 0 until its stream loads. */
+    val previousEpisodeDurationMs: Long = 0L,
+) {
+    val crossesToPreviousEpisode: Boolean get() = previousEpisodeOverflowMs > 0L
+}
+
+internal fun stageSeekPreview(
+    startMs: Long,
+    durationMs: Long,
+    width: Int,
+    dx: Float,
+    canRewindPreviousEpisode: Boolean = false,
+    previousEpisodeNumber: Int = 0,
+    previousEpisodeDurationMs: Long = 0L,
+): StageSeekPreview {
+    val rawTarget = startMs + stageSeekDeltaMs(durationMs, width, dx)
+    if (canRewindPreviousEpisode && rawTarget < 0L) {
+        val overflowMs = -rawTarget
+        val targetMs = if (previousEpisodeDurationMs > 0L) tailSeekPositionMs(previousEpisodeDurationMs, overflowMs) else 0L
+        return StageSeekPreview(
+            startMs = startMs,
+            targetMs = targetMs,
+            durationMs = durationMs,
+            previousEpisodeOverflowMs = overflowMs,
+            previousEpisodeNumber = previousEpisodeNumber,
+            previousEpisodeDurationMs = previousEpisodeDurationMs,
+        )
+    }
+    return StageSeekPreview(
+        startMs = startMs,
+        targetMs = rawTarget.coerceIn(0L, durationMs),
+        durationMs = durationMs,
+    )
+}
+
+internal fun stageSeekPreviewText(preview: StageSeekPreview): String {
+    if (preview.crossesToPreviousEpisode) {
+        val epLabel = if (preview.previousEpisodeNumber > 0) "上一集 · 第 ${preview.previousEpisodeNumber} 集" else "上一集"
+        if (preview.previousEpisodeDurationMs > 0L) {
+            val totalRewindSec = maxOf(1L, ((preview.startMs + preview.previousEpisodeOverflowMs) / 1000.0).roundToLong())
+            return "$epLabel  ${formatTime(preview.targetMs / 1000)} / ${formatTime(preview.previousEpisodeDurationMs / 1000)} (-${totalRewindSec}s)"
+        }
+        val overflowSec = maxOf(1L, (preview.previousEpisodeOverflowMs / 1000.0).roundToLong())
+        return "$epLabel  末尾 -${overflowSec}s"
+    }
+    val seconds = ((preview.targetMs - preview.startMs) / 1000.0).roundToLong()
+    val offset = if (seconds > 0) "+$seconds" else seconds.toString()
+    return "${formatTime(preview.targetMs / 1000)} / ${formatTime(preview.durationMs / 1000)} (${offset}s)"
+}
+
+/** Which quarter of the phone feed's stage a sideways drag starts in decides what it does (#987). */
+internal enum class SidewaysZone { TOP, MIDDLE, BOTTOM }
+
+internal fun sidewaysZone(y: Float, height: Float): SidewaysZone = when {
+    y < height * 0.25f -> SidewaysZone.TOP
+    y > height * 0.75f -> SidewaysZone.BOTTOM
+    else -> SidewaysZone.MIDDLE
+}
+
+/** How far a sideways swipe above the bottom quarter must travel before it counts. */
+private val SidewaysSwipe = 56.dp
+
+/** A vertical drag a stage takes for itself instead of a step (#1081): [move] gets its dy in px from the press, [end] its lift. */
+internal interface VerticalPan {
+    fun move(dy: Float)
+    fun end()
+
+    /** Takes the drag and does nothing with it. */
+    object None : VerticalPan {
+        override fun move(dy: Float) = Unit
+        override fun end() = Unit
+    }
+}
 
 /** What a tap or a double tap on a phone player's picture does (#868). */
 internal enum class StageTap { PLAY_PAUSE, TOGGLE_CONTROLS, LIKE, SEEK, NONE }
 
 /**
- * The short feed: the [TapToPause] tap plays or pauses and the other one shows or hides the controls, except that
- * under single-tap pause a double tap likes where liking exists. Live never pauses in the feed, so its tap shows
- * or hides the controls and its double tap likes.
+ * The short feed: while [likes] (设置 › 双击点赞) is on, a video with likes taps as Douyin's, whichever [TapToPause]
+ * is set: the tap plays or pauses and the double tap likes (#988). Elsewhere, or with [likes] off (#1095), the
+ * [TapToPause] tap plays or pauses and the other one shows or hides the controls. Live never pauses in the feed, so
+ * its tap shows or hides the controls and its double tap likes, or does nothing with [likes] off.
  */
-internal fun shortFeedTap(double: Boolean, mode: TapToPause, live: Boolean, canLike: Boolean): StageTap = when {
-    live -> if (double) StageTap.LIKE else StageTap.TOGGLE_CONTROLS
+internal fun shortFeedTap(double: Boolean, mode: TapToPause, live: Boolean, canLike: Boolean, likes: Boolean = true): StageTap = when {
+    live -> if (!double) StageTap.TOGGLE_CONTROLS else if (likes) StageTap.LIKE else StageTap.NONE
+    canLike && likes -> if (double) StageTap.LIKE else StageTap.PLAY_PAUSE
     (mode == TapToPause.SINGLE) != double -> StageTap.PLAY_PAUSE
-    double && canLike -> StageTap.LIKE
     else -> StageTap.TOGGLE_CONTROLS
 }
 
@@ -661,21 +834,47 @@ internal fun TouchStageGestures(
     onTap: (() -> Unit)? = null,
     onStep: (Int) -> Unit,
     onSeek: (Long) -> Unit = pb::seekTo,
+    /** 1-based previous episode number when horizontal rewind past 00:00 crosses into the previous episode (#1258). */
+    previousEpisodeNumber: Int = 0,
+    /** Known duration of the previous episode in ms, or 0 if not known until loaded (#1258). */
+    previousEpisodeDurationMs: Long = 0L,
+    /** Called with positive overflow ms past 00:00 when rewinding across episode boundary (#1258). */
+    onRewindPreviousEpisode: ((overflowMs: Long) -> Unit)? = null,
     acceptsDown: (PointerType) -> Boolean = { true },
     /** Whether a vertical swipe starting at this point steps the feed. */
     stepsFrom: (Offset) -> Boolean = { true },
     /** The vertical feed's stage, moved by a vertical drag (#792). */
     slide: ShortSlide? = null,
+    /**
+     * The phone feed's sideways swipes (#987): a horizontal drag from the bottom quarter still seeks, one from
+     * above it gets this on release past [SidewaysSwipe] with its zone and whether it went leftward. Null seeks
+     * from anywhere.
+     */
+    onSideways: ((zone: SidewaysZone, leftward: Boolean) -> Unit)? = null,
+    /**
+     * The pan a vertical drag from this point of a stage this size takes instead of stepping, or null to step:
+     * the landscape phone feed's brightness and volume at its sides (#1081).
+     */
+    verticalPan: ((at: Offset, stage: IntSize) -> VerticalPan?)? = null,
+    /** What a horizontal drag from anywhere moves instead of seeking or [onSideways]: a 图文 post's pictures (#1388). */
+    sidewaysPan: SidewaysPan? = null,
     content: @Composable () -> Unit = {},
 ) {
     val sessionId = pb.session?.sessionId
+    val sideways by rememberUpdatedState(onSideways)
+    val panFrom by rememberUpdatedState(verticalPan)
+    val panSideways by rememberUpdatedState(sidewaysPan)
     val tap by rememberUpdatedState(onTap)
     val accepts by rememberUpdatedState(acceptsDown)
     val stepsAt by rememberUpdatedState(stepsFrom)
     val step by rememberUpdatedState(onStep)
     val seek by rememberUpdatedState(onSeek)
-    var preview by remember(sessionId) { mutableStateOf<SeekPreview?>(null) }
-    val gestures = Modifier.fillMaxSize().pointerInput(pb, sessionId, live, pb.switching) {
+    val rewindPrevious by rememberUpdatedState(onRewindPreviousEpisode)
+    val prevEpNumber by rememberUpdatedState(previousEpisodeNumber)
+    val prevEpDurationMs by rememberUpdatedState(previousEpisodeDurationMs)
+    var preview by remember { mutableStateOf<StageSeekPreview?>(null) }
+    LaunchedEffect(sessionId) { preview = null }
+    val gestures = Modifier.fillMaxSize().pointerInput(pb, live) {
         awaitEachGesture {
             // The tap detector takes down. Claim movement only once, on the first axis past slop.
             val down = awaitFirstDown(requireUnconsumed = false)
@@ -685,6 +884,18 @@ internal fun TouchStageGestures(
             val delta = first.position - down.position
             if (abs(delta.y) >= abs(delta.x)) {
                 if (!shortFeed && !live || !stepsAt(down.position)) return@awaitEachGesture
+                panFrom?.invoke(down.position, size)?.let { pan ->
+                    pan.move(delta.y)
+                    try {
+                        drag(first.id) {
+                            pan.move(it.position.y - down.position.y)
+                            it.consume()
+                        }
+                    } finally {
+                        pan.end()
+                    }
+                    return@awaitEachGesture
+                }
                 var dy = delta.y
                 slide?.dragTo(dy)
                 val released = drag(first.id) {
@@ -696,33 +907,81 @@ internal fun TouchStageGestures(
                 if (slide != null) slide.release(dir, step) else dir?.let(step)
                 return@awaitEachGesture
             }
+            panSideways?.let { pan ->
+                var dx = delta.x
+                pan.begin()
+                pan.moveTo(dx)
+                var released = false
+                try {
+                    released = drag(first.id) {
+                        dx = it.position.x - down.position.x
+                        pan.moveTo(dx)
+                        it.consume()
+                    }
+                } finally {
+                    pan.release(if (released) dx else 0f)
+                }
+                return@awaitEachGesture
+            }
+            val swipe = sideways
+            val zone = sidewaysZone(down.position.y, size.height.toFloat())
+            if (swipe != null && zone != SidewaysZone.BOTTOM) {
+                var dx = delta.x
+                val released = drag(first.id) {
+                    dx = it.position.x - down.position.x
+                    it.consume()
+                }
+                if (released && abs(dx) >= SidewaysSwipe.toPx()) swipe(zone, dx < 0)
+                return@awaitEachGesture
+            }
             if (live || pb.switching || pb.session?.isLive != false) return@awaitEachGesture
+            val startSessionId = pb.session?.sessionId ?: return@awaitEachGesture
             val duration = pb.durationMs()
             if (duration <= 0) return@awaitEachGesture
             val start = pb.positionMs()
-            fun previewAt(dx: Float) = SeekPreview(start, stageSeekTarget(start, duration, size.width, dx), duration)
+            val canRewindPrev = rewindPrevious != null
+            val prevNumber = prevEpNumber
+            val prevDuration = prevEpDurationMs
+            fun previewAt(dx: Float) = stageSeekPreview(
+                startMs = start,
+                durationMs = duration,
+                width = size.width,
+                dx = dx,
+                canRewindPreviousEpisode = canRewindPrev,
+                previousEpisodeNumber = prevNumber,
+                previousEpisodeDurationMs = prevDuration,
+            )
             preview = previewAt(delta.x)
             try {
                 val released = drag(first.id) {
                     preview = previewAt(it.position.x - down.position.x)
                     it.consume()
                 }
-                if (released && pb.session?.sessionId == sessionId && !pb.switching) preview?.let { seek(it.targetMs) }
+                val finalPreview = preview
+                if (released && pb.session?.sessionId == startSessionId && !pb.switching && finalPreview != null) {
+                    if (finalPreview.crossesToPreviousEpisode) {
+                        rewindPrevious?.invoke(finalPreview.previousEpisodeOverflowMs)
+                    } else {
+                        seek(finalPreview.targetMs)
+                    }
+                }
             } finally {
                 preview = null
             }
         }
     }
-    val taps = if (onTap == null) Modifier else Modifier.pointerInput(pb, sessionId, tapToPause) {
+    val taps = if (onTap == null) Modifier else Modifier.pointerInput(pb, shortFeed, live, tapToPause) {
         var boosted = false
         val singlePauses = tapToPause == TapToPause.SINGLE
         detectTapGestures(
             onTap = { if (singlePauses) pb.togglePlayPause() else tap?.invoke() },
             onDoubleTap = { if (singlePauses) tap?.invoke() else pb.togglePlayPause() },
-            onLongPress = if (shortFeed && sessionId != null) {
+            onLongPress = if (shortFeed && !live) {
                 {
-                    boosted = true
-                    pb.boost(true)
+                    if (pb.session != null) {
+                        boosted = true
+                        pb.boost(true)
+                    }
                 }
             } else null,
             onPress = {
@@ -740,10 +999,8 @@ internal fun TouchStageGestures(
     Box(gestures.then(taps), contentAlignment = Alignment.Center) {
         content()
         preview?.let {
-            val seconds = ((it.targetMs - it.startMs) / 1000.0).roundToLong()
-            val offset = if (seconds > 0) "+$seconds" else seconds.toString()
             Text(
-                "${formatTime(it.targetMs / 1000)} / ${formatTime(it.durationMs / 1000)} (${offset}s)",
+                stageSeekPreviewText(it),
                 style = MaterialTheme.typography.titleMedium, color = Color.White,
                 modifier = Modifier.background(Color(0xFF202026), RoundedCornerShape(24.dp))
                     .padding(horizontal = 20.dp, vertical = 12.dp),

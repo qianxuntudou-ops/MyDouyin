@@ -62,10 +62,18 @@ func TestPluginGalleryNavigation(t *testing.T) {
 	click("山与海")
 	env.wait(t, "first image and caption", func() bool { return tt.HasText("沿岸的风景") && tt.HasText("1 / 2") })
 	waitImage("https://example.org/mountain.jpg")
+	env.wait(t, "the next image loaded ahead", func() bool {
+		pic := p.img.m["@gallery:https://example.org/sea.jpg"]
+		return pic != nil && pic.bmp != nil && pic.drawn == 0
+	})
 	if p.player != nil {
 		t.Fatal("gallery opened a media player")
 	}
-	tt.SetSize(420, 640)
+	// 420 wide is a main pane beside a side one: a window of its own never
+	// gets that narrow, and Linux's window buttons would cover 返回 in it.
+	tt.SetSize(minWinW, 640)
+	env.a.split.on, env.a.split.side, env.a.split.percent = true, modeHongguo, 420.0/minWinW*100
+	tt.Frame()
 	tt.Frame()
 	for _, label := range []string{"下一张", "沿岸的风景", "返回"} {
 		if r, ok := tt.Find(label); !ok || r.X < 0 || r.Y < 0 || r.X+r.W > 420 || r.Y+r.H > 640 {
@@ -73,6 +81,9 @@ func TestPluginGalleryNavigation(t *testing.T) {
 		}
 	}
 	click("下一张")
+	if tt.HasText("图片载入中…") {
+		t.Fatal("the next image was not ready when shown")
+	}
 	waitImage("https://example.org/sea.jpg")
 	if !tt.HasText("2 / 2") {
 		t.Fatalf("next image: %q", tt.Texts())
@@ -83,6 +94,7 @@ func TestPluginGalleryNavigation(t *testing.T) {
 		t.Fatalf("previous image: %q", tt.Texts())
 	}
 	click("返回")
+	env.a.split.on = false
 	tt.SetSize(1100, 760)
 	tt.Frame()
 	click("山峰")

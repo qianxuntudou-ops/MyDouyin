@@ -91,6 +91,7 @@ var enTextHongguo = map[string]string{
 	"未命名剧集":         "Untitled drama",
 	// hg_player.go
 	"智能":                 "Auto",
+	"智能 · %s":            "Auto · %s",
 	"%s暂未上线":             "%s isn't out yet",
 	"选季":                 "Season",
 	"没有别的已上线的季":          "No other released seasons",
@@ -241,6 +242,8 @@ var enTextHongguo = map[string]string{
 	"我的预约 · %d 部上线":      "My reminders · %d out",
 	"我的追剧":               "My shows",
 	"最近观看":               "Recently watched",
+	"已看完：%d 部，共 %d 集":    "Watched: %d dramas, %d episodes",
+	"按最近观看统计，包含未追剧的作品，每季单独计数": "Based on recent history, including shows you don’t follow. Seasons count separately.",
 	"同步失败：%s":            "Sync failed: %s",
 	"还没有追剧收藏，在剧集详情页点击「追剧」即可加入": "Nothing in My shows yet. Tap \"My shows\" on a drama's page to add it",
 	"正在同步红果账号…":    "Syncing Hongguo account…",
@@ -248,6 +251,7 @@ var enTextHongguo = map[string]string{
 	"共%d集":         "%d episodes",
 	"仅本机":          "This device only",
 	"继续观看":         "Continue watching",
+	"未开始观看":        "Not started",
 	"查看剧集":         "View drama",
 	"同步到账号":        "Sync to account",
 	"取消追剧":         "Remove from My shows",
@@ -382,4 +386,10 @@ var enTextHongguo = map[string]string{
 	"官网要求额外安全验证，请稍后刷新二维码":                   "The website requires extra security verification. Refresh the QR code later",
 	// ../drama/view.go
 	"剧集为空": "No episodes",
+	// hg_backup.go (#1110)
+	"红果追剧备份":    "Hongguo Drama Backup",
+	"导出追剧":      "Export Dramas",
+	"导入追剧":      "Import Dramas",
+	"已导出红果追剧备份": "Exported Hongguo drama backup",
+	"已导入红果追剧：新增 %d 部，更新进度 %d 部": "Imported Hongguo dramas: %d added, %d with progress moved forward",
 }

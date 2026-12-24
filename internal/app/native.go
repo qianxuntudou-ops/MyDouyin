@@ -33,6 +33,9 @@ type nativeSurface struct {
 	hidingWin    *mygo.Window
 	hidingPlayer *streamPlayer
 	hideFrames   int
+	// wheel, if set, sees the wheel over the background before the
+	// background swallows it: the window's Ctrl + wheel zoom (#965).
+	wheel func(ui.InputEvent) bool
 }
 
 func (s *nativeSurface) closeRetiring() {
@@ -175,6 +178,9 @@ func videoPictureReady(p videoPlayer) bool {
 		}
 		return s.bitmap != nil
 	}
+	if r, ok := p.(interface{ PictureReady() bool }); ok { // a player that tells
+		return r.PictureReady()
+	}
 	return p != nil
 }
 
@@ -186,11 +192,16 @@ func (s *nativeSurface) video(c *ui.Context, p videoPlayer, cover bool, viewport
 	return s.videoFit(c, p, onOff(cover, ui.Cover, ui.Contain), viewport, radius)
 }
 
-func (s *nativeSurface) videoFit(c *ui.Context, p videoPlayer, fit ui.Fit, viewport ui.Element, radius float32) ui.Element {
-	var o orientation
+// orientationOf is how p's picture is turned and mirrored as videoFit shows it.
+func (s *nativeSurface) orientationOf(p videoPlayer) (o orientation) {
 	if s.rotation != nil && !s.unrotatedCapture {
 		o = s.rotation.of(p)
 	}
+	return o
+}
+
+func (s *nativeSurface) videoFit(c *ui.Context, p videoPlayer, fit ui.Fit, viewport ui.Element, radius float32) ui.Element {
+	o := s.orientationOf(p)
 	cover := fit == ui.Cover
 	stream, ok := p.(*streamPlayer)
 	if !ok || !stream.native || s.window == nil {
@@ -274,6 +285,9 @@ func (s *nativeSurface) bounds() (ui.Rect, ui.Rect) {
 // show through a transparent parent, and scroll clipping stays aligned on resize.
 func (s *nativeSurface) background(c *ui.Context, color ui.Color) {
 	ui.Box(c.Key("video-bg")).Absolute().Top(0).Left(0).Right(0).Bottom(0).ZIndex(-1).HandleInput(func(ev ui.InputEvent) bool {
+		if s.wheel != nil && s.wheel(ev) {
+			return true
+		}
 		return ev.Kind == ui.InputPointerDown || ev.Kind == ui.InputPointerUp || ev.Kind == ui.InputScroll
 	}).Draw(func(p *ui.Painter, r ui.Rect) {
 		s.root = r

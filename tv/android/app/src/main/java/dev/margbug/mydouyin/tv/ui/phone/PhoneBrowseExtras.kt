@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.episodeLabel
 import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.Cover
 import dev.margbug.mydouyin.tv.ui.Load
@@ -38,6 +39,7 @@ import dev.margbug.mydouyin.tv.ui.designsystem.MyDouyinRadius
 import dev.margbug.mydouyin.tv.ui.designsystem.PhoneCard
 import dev.margbug.mydouyin.tv.ui.designsystem.PhoneIcon
 import dev.margbug.mydouyin.tv.ui.designsystem.PhoneIcons
+import dev.margbug.mydouyin.tv.ui.designsystem.progressFillFor
 import dev.margbug.mydouyin.tv.ui.formatTime
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 
@@ -70,6 +72,7 @@ internal fun PhoneContinueResumeStrip(
     val eyebrowDetail = when {
         card.source == Mode.HONGGUO && card.episode > 0 ->
             "$eyebrowBase · 第 ${card.episode} 集 · ${formatTime(card.progressSec.toLong())}"
+        card.episodeLabel.isNotEmpty() -> "$eyebrowBase · ${card.episodeLabel} · ${formatTime(card.progressSec.toLong())}"
         card.episode > 0 && card.totalEpisodes > 0 -> "$eyebrowBase · 第 ${card.episode}/${card.totalEpisodes} 集"
         card.progressSec > 0 -> "$eyebrowBase · ${formatTime(card.progressSec.toLong())}"
         else -> eyebrowBase
@@ -169,7 +172,7 @@ internal fun PhoneContinueResumeStrip(
                         modifier = Modifier
                             .fillMaxWidth(progress)
                             .fillMaxHeight()
-                            .background(accent),
+                            .background(progressFillFor(card.source, accent)),
                     )
                 }
             }

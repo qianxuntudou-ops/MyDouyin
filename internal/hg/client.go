@@ -430,6 +430,7 @@ func (t *rawHTTPTransport) Do(ctx context.Context, req *sdk.Request) (*sdk.Respo
 	}
 	headers := make(map[string]string, len(resp.Header))
 	captureNewReleaseContentTypes(ctx, req.URL, body)
+	captureRaw(ctx, req.URL, body)
 	for k, values := range resp.Header {
 		if strings.EqualFold(k, "Set-Cookie") || strings.EqualFold(k, "Cookie") {
 			continue
@@ -477,11 +478,17 @@ func (c *Client) Search(ctx context.Context, query, cursor string, filter Search
 	if filter != SearchAll {
 		opts.Filters = []string{string(filter)}
 	}
+	ctx, rc := withRawCapture(ctx, searchTabPath)
 	page, err := c.sdkClient().Search(ctx, query, opts)
 	if err != nil {
 		return Page[Series]{}, err
 	}
-	return mapSummaryPage(page), nil
+	out := mapSummaryPage(page)
+	out.Items = withSearchAlbums(out.Items, searchAlbums(rc.bytes()))
+	for _, s := range out.Items {
+		c.noteContentType(s.ID, s.ContentType)
+	}
+	return out, nil
 }
 
 func (c *Client) Suggest(ctx context.Context, prefix string) ([]string, error) {
@@ -576,10 +583,12 @@ func (c *Client) NewReleases(ctx context.Context, date, cursor string) (NewRelea
 }
 
 func (c *Client) GetSeries(ctx context.Context, seriesID string) (Series, error) {
-	series, err := c.sdkClient().GetSeries(ctx, seriesID)
+	sc := c.sdkClient()
+	series, err := sc.GetSeries(ctx, seriesID)
 	if err != nil {
 		return Series{}, err
 	}
+	settleAlbum(ctx, sc, series)
 	s := mapSeriesDetail(series)
 	c.noteContentType(s.ID, s.ContentType)
 	return s, nil
@@ -605,13 +614,15 @@ func (c *Client) GetSeriesBatch(ctx context.Context, seriesIDs []string) ([]Seri
 	if len(valid) == 0 {
 		return nil, nil
 	}
-	details, err := c.sdkClient().GetSeriesBatch(ctx, valid)
+	sc := c.sdkClient()
+	details, err := sc.GetSeriesBatch(ctx, valid)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]Series, 0, len(details))
 	for _, d := range details {
 		if d.Series != nil {
+			settleAlbum(ctx, sc, d.Series)
 			s := mapSeriesDetail(d.Series)
 			c.noteContentType(s.ID, s.ContentType)
 			out = append(out, s)
@@ -692,15 +703,22 @@ func (c *Client) ListEpisodes(ctx context.Context, seriesID string) ([]Episode, 
 
 // episodesElsewhere answers for a series whose video_detail listed no
 // episodes, which openhongguo calls ErrAnonymousLimited: the player's batch
-// detail, a separate endpoint, lists them or says there are none. Only when
-// it cannot answer does video_detail's own count decide, though that count
-// comes from the same kind of answer that listed none (#924). nil, nil is a
-// series with no episodes.
+// detail, a separate endpoint, lists them or says there are none. A 合集
+// lists its videos only in album_detail. Only when the batch cannot answer
+// does video_detail's own count decide, though that count comes from the
+// same kind of answer that listed none (#924). nil, nil is a series with no
+// episodes.
 func episodesElsewhere(ctx context.Context, sc *sdk.Client, seriesID string, limited error) (*sdk.Page[model.Episode], error) {
 	if details, err := sc.GetSeriesBatch(ctx, []string{seriesID}); err == nil && len(details) == 1 && details[0].Series != nil {
 		switch {
 		case len(details[0].Episodes) > 0:
 			return &sdk.Page[model.Episode]{Items: details[0].Episodes}, nil
+		case int(details[0].Series.ContentType) == ContentTypeAlbum:
+			album, err := albumDetail(ctx, sc, seriesID)
+			if err != nil || len(album.Episodes) == 0 {
+				return nil, limited
+			}
+			return &sdk.Page[model.Episode]{Items: album.Episodes}, nil
 		case details[0].Series.EpisodeCount == 0:
 			return nil, nil
 		}
@@ -1033,6 +1051,7 @@ func mapSeriesSummaries(items []model.SeriesSummary) []Series {
 			Title:        item.Title,
 			CoverURL:     item.CoverURL,
 			Abstract:     item.Description,
+			Author:       parseAuthor(item.Author),
 			Category:     item.Category,
 			EpisodeCount: item.EpisodeCount,
 		})
@@ -1061,6 +1080,7 @@ func mapSeriesDetail(m *model.Series) Series {
 		Title:         m.Title,
 		CoverURL:      m.CoverURL,
 		Abstract:      m.Description,
+		Author:        parseAuthor(m.Author),
 		Category:      m.Category,
 		StatusText:    statusText,
 		AlbumID:       m.RelatedAlbumID,
@@ -1092,6 +1112,13 @@ func mapSeriesDetail(m *model.Series) Series {
 		case model.InfoScore:
 			if s.Score == "" {
 				s.Score = text
+			}
+		case model.InfoAuthorName:
+			if s.Author == "" {
+				s.Author = parseAuthor(text)
+			}
+			if s.AuthorID == "" {
+				s.AuthorID = extractAuthorIDFromSchema(row.Schema)
 			}
 		case model.InfoTags, model.InfoPlotTag:
 			tags = append(tags, splitList(text)...)
@@ -1435,6 +1462,32 @@ func formatHeat(heat int64) string {
 		return fmt.Sprintf("%.1f万热度", float64(heat)/10000.0)
 	}
 	return fmt.Sprintf("%d热度", heat)
+}
+
+func parseAuthor(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, prefix := range []string{"作者：", "作者:", "作者·", "编剧：", "编剧:", "编剧·", "原著：", "原著:", "原著·"} {
+		s = strings.TrimPrefix(s, prefix)
+	}
+	return strings.TrimSpace(s)
+}
+
+func extractAuthorIDFromSchema(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	for _, key := range []string{"user_id", "author_id", "uid"} {
+		if id := strings.TrimSpace(q.Get(key)); id != "" && id != "0" {
+			return id
+		}
+	}
+	return ""
 }
 
 func parseActors(raw string) []string {

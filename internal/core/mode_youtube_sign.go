@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -39,7 +38,12 @@ func errNoYTSigner() *Error {
 }
 
 // prepare gives ws's SABR URL with its n solved and a poToken for its video.
+// The TV client's stream takes no poToken, so no WebView either.
 func (s *ytSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string, []byte, error) {
+	if ws.TVClient {
+		u, err := s.solveURL(ctx, ws)
+		return u, nil, err
+	}
 	if o := s.e.companion(); o != nil {
 		req := YTPrepare{VideoID: ws.VideoID, ServerABRURL: ws.ServerABRURL, PlayerJSURL: ws.PlayerJSURL}
 		if ws.BgChallenge != nil {
@@ -66,6 +70,26 @@ func (s *ytSigner) prepare(ctx context.Context, ws *yt.WatchSession) (string, []
 		return s.local.prepare(ctx, ws)
 	}
 	return "", nil, errNoYTSigner()
+}
+
+func (s *ytSigner) solveURL(ctx context.Context, ws *yt.WatchSession) (string, error) {
+	u, err := url.Parse(ws.ServerABRURL)
+	if err != nil || ws.ServerABRURL == "" {
+		return "", errors.New("缺少 SABR 流地址")
+	}
+	q := u.Query()
+	if n := q.Get("n"); n != "" {
+		if ws.PlayerJSURL == "" {
+			return "", errors.New("缺少播放器签名脚本")
+		}
+		solved, err := s.solveN(ctx, ws.PlayerJSURL, n)
+		if err != nil {
+			return "", fmt.Errorf("解析播放参数失败：%w", err)
+		}
+		q.Set("n", solved)
+		u.RawQuery = q.Encode()
+	}
+	return u.String(), nil
 }
 
 // mintPo renews the video's proof after SABR rejects it (status 3).
@@ -257,11 +281,11 @@ func (w *ytLocalSigner) loadSignerLocked(ctx context.Context, jsURL string) erro
 	if err != nil {
 		return fmt.Errorf("下载播放器脚本失败：%w", err)
 	}
-	signer, err := ytFindPlayerSigner(code)
+	signer, err := yt.FindPlayerSigner(code)
 	if err != nil {
 		return err
 	}
-	body, err := ytUnwrapPlayerIIFE(code)
+	body, err := yt.UnwrapPlayerIIFE(code)
 	if err != nil {
 		return err
 	}
@@ -274,10 +298,10 @@ globalThis.navigator = { userAgent: "Mozilla/5.0" };
 globalThis.XMLHttpRequest = function(){};
 var g = {}, _yt_player = g;
 try { ` + body + ` } catch (e) {}
-var fn = ` + signer.name + `;
+var fn = ` + signer.Name + `;
 if (typeof fn !== "function") throw new Error("签名函数没有生成");
 return function(nVal) {
-	` + signer.setup + `
+	` + signer.Setup + `
 	var u = fn('https://youtube.com/watch?v=dQw4w9WgXcQ', 's', undefined);
 	u.set('n', nVal);
 	var proto = Object.getPrototypeOf(u);
@@ -483,54 +507,4 @@ func ytDecodeWebSafeB64(s string) ([]byte, error) {
 		s += strings.Repeat("=", 4-m)
 	}
 	return base64.StdEncoding.DecodeString(s)
-}
-
-// ytReSigner matches the player's URL builder, as internal/app/yt_web.go
-// does: X=function(a,b,c){...a=new g.Y(a,!0);...}, its strings looked up in
-// a table keyed by a slot each caller seeds right before the call.
-var (
-	ytReSigner     = regexp.MustCompile(`(?:^|[;,\n])([A-Za-z0-9_$]+)=function\(a,b(?:=[^,(){}]*)?,c(?:=[^,(){}]*)?\)\{([^{}]{0,200}?)\ba=new g\.[A-Za-z0-9_$]+\(a,!0\);`)
-	ytReSignerSlot = regexp.MustCompile(`var [A-Za-z0-9_$]+=([A-Za-z0-9_$.]+\[\d+\])%\d+;`)
-)
-
-type ytPlayerSigner struct {
-	name  string
-	setup string // the statement seeding the slot before each call; "" for a plain player
-}
-
-func ytFindPlayerSigner(code string) (ytPlayerSigner, error) {
-	m := ytReSigner.FindStringSubmatch(code)
-	if m == nil {
-		return ytPlayerSigner{}, errors.New("未在 base.js 中定位到签名函数")
-	}
-	s := ytPlayerSigner{name: m[1]}
-	slot := ytReSignerSlot.FindStringSubmatch(m[2])
-	if slot == nil {
-		return s, nil
-	}
-	call := regexp.MustCompile(`(` + regexp.QuoteMeta(slot[1]) + `=\d+;)[A-Za-z0-9_$]+=` + regexp.QuoteMeta(s.name) + `\(`)
-	c := call.FindStringSubmatch(code)
-	if c == nil {
-		return ytPlayerSigner{}, fmt.Errorf("未在 base.js 中找到签名函数 %s 的密钥 %s", s.name, slot[1])
-	}
-	s.setup = c[1]
-	return s, nil
-}
-
-func ytUnwrapPlayerIIFE(code string) (string, error) {
-	i := strings.Index(code, "(function(")
-	if i < 0 {
-		return "", errors.New("player IIFE not found")
-	}
-	open := strings.IndexByte(code[i:], '{')
-	if open < 0 {
-		return "", errors.New("player IIFE open brace not found")
-	}
-	open += i
-	end := strings.LastIndex(code, "})(")
-	if end <= open {
-		return "", errors.New("player IIFE close not found")
-	}
-	body := strings.TrimSpace(code[open+1 : end])
-	return strings.TrimPrefix(body, "var window=this;"), nil
 }

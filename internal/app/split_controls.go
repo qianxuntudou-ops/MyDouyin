@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"douyin/internal/media"
 	"douyin/internal/yt"
 )
 
@@ -226,10 +227,19 @@ func sideChip(c *ui.Context, key, text, label string, on, open bool) ui.Element 
 }
 
 // sideBarMenu rises k's menu, width wide, from anchor while it is open; a
-// click outside it closes it.
-func (a *app) sideBarMenu(c *ui.Context, k sideMenuKind, anchor ui.Element, width float32, items func()) {
+// click outside it closes it. A picker opens as the pointer comes onto
+// anchor too, as hoverOpen has it.
+func (a *app) sideBarMenu(c *ui.Context, k sideMenuKind, anchor ui.Element, width float32, picker bool, items func()) {
+	key := fmt.Sprintf("split-side-menu-%d", k)
 	open := a.split.menu == k
-	barMenu(c, fmt.Sprintf("split-side-menu-%d", k), anchor, &open, width, items)
+	var rect *ui.Rect
+	if picker {
+		rect = a.hoverOpen(c, key, anchor, &open)
+		if open {
+			a.split.menu = k
+		}
+	}
+	a.barMenuRect(c, key, anchor, &open, width, items, rect)
 	if !open && a.split.menu == k {
 		a.split.menu = sideMenuNone
 	}
@@ -241,10 +251,7 @@ func (a *app) sideSpeedMenu(c *ui.Context) {
 	cur := a.speedOf(side)
 	label := speedLabel(cur)
 	b := sideChip(c, "split-side-speed", label, "副栏倍速："+label, math.Abs(cur-1) >= 0.01, a.split.menu == sideMenuSpeed)
-	if b.Clicked() {
-		a.toggleSideMenu(sideMenuSpeed)
-	}
-	a.sideBarMenu(c, sideMenuSpeed, b, 84, func() {
+	a.sideBarMenu(c, sideMenuSpeed, b, 84, true, func() {
 		for _, s := range sideSpeeds {
 			if choice(c, strconv.FormatFloat(s, 'f', -1, 64)+"x", math.Abs(s-cur) < 0.01).Clicked() {
 				a.split.menu = sideMenuNone
@@ -257,10 +264,7 @@ func (a *app) sideSpeedMenu(c *ui.Context) {
 // sideQualityMenu chooses the side's definition, or its line.
 func (a *app) sideQualityMenu(c *ui.Context, sp sidePlay, w float32) {
 	b := sideChip(c, "split-side-quality", sp.quality, "副栏清晰度："+sp.quality, false, a.split.menu == sideMenuQuality)
-	if b.Clicked() {
-		a.toggleSideMenu(sideMenuQuality)
-	}
-	a.sideBarMenu(c, sideMenuQuality, b, min(172, w-16), func() {
+	a.sideBarMenu(c, sideMenuQuality, b, min(172, w-16), true, func() {
 		for _, o := range sp.qualities() {
 			if choice(c, o.label, o.on).Clicked() {
 				a.split.menu = sideMenuNone
@@ -278,7 +282,7 @@ func (a *app) sideEpisodesMenu(c *ui.Context, sp sidePlay, w float32) {
 	if b.Clicked() {
 		a.toggleSideMenu(sideMenuEpisodes)
 	}
-	a.sideBarMenu(c, sideMenuEpisodes, b, min(240, w-16), func() {
+	a.sideBarMenu(c, sideMenuEpisodes, b, min(240, w-16), false, func() {
 		opts := sp.episodes()
 		ui.Text(c, tl(fmt.Sprintf("选集（%d）", len(opts)))).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Margin(4, 10, 4, 10)
 		ui.Scroll(c.Key("split-side-episode-list")).MaxHeight(300).Shrink(0).Gap(1).Children(func() {
@@ -319,13 +323,7 @@ func (a *app) sideVolumeButton(c *ui.Context) {
 	silent := a.split.sideMuted || a.sideVolume() == 0
 	label := onOff(silent, "副栏取消静音", "副栏静音")
 	b := iconButton(c.Key("split-side-volume"), onOff(silent, iconMuted, iconVolume), sideBarIcon+1, pal.text, label).
-		HandleInput(func(ev ui.InputEvent) bool {
-			d, ok := wheelVolume(ev)
-			if ok {
-				a.setSideVolume(a.sideVolume()+d, false)
-			}
-			return ok
-		})
+		HandleInput(a.volumeWheel(a.nudgeSideVolume))
 	if b.Clicked() {
 		v := a.sideVolume()
 		if silent && v == 0 {
@@ -333,48 +331,22 @@ func (a *app) sideVolumeButton(c *ui.Context) {
 		}
 		a.setSideVolume(v, !silent)
 	}
-
-	hover := b.Hovered() || a.split.volumeHeld
-	if bb := b.Bounds(); bb.W > 0 && a.split.volumeRect.W > 0 {
-		px, py, _ := b.PointerPosition()
-		hover = hover || nearby(a.split.volumeRect, bb.X+px, bb.Y+py, 12)
-	}
-	switch {
-	case hover:
-		a.split.menu = sideMenuVolume
-	case a.split.menu == sideMenuVolume:
-		a.split.menu = sideMenuNone
-	}
-	if !hover {
-		a.split.volumeRect, a.split.volumeHeld = ui.Rect{}, false
-	}
 	open := a.split.menu == sideMenuVolume
-	barMenuRect(c, "split-side-volume-menu", b, &open, 48, func() {
-		v := onOff(a.split.sideMuted, 0, a.sideVolume())
-		ui.Text(c, tl(strconv.Itoa(int(math.Round(v*100))))).FontSize(12).TextColor(vid.text).AlignSelf(ui.Center).Margin(4, 0)
-		const knob, track = 14, 4
-		sl := ui.SliderBase(c.Key("split-side-volume-slider"), &v, 0, 1).Vertical().Size(knob+12, 110).PaddingY(knob / 2).Step(0.01).
-			AlignSelf(ui.Center).FocusRing(false).Label(tl("副栏音量大小"))
-		_, a.split.volumeHeld = sl.PressedButton()
-		if sl.Changed() {
+	a.volumeMenu(c, "split-side-volume-menu", b, &open, a.nudgeSideVolume, func() {
+		if v, ok := a.volumeControl(c, "split-side-volume", "副栏音量大小", onOff(a.split.sideMuted, 0, a.sideVolume()), &a.bar().held); ok {
 			a.setSideVolume(v, false)
 		}
-		sl.Draw(func(p *ui.Painter, r ui.Rect) {
-			top, foot := r.Y+knob/2, r.Y+r.H-knob/2
-			x := r.X + (r.W-track)/2
-			y := foot - (foot-top)*float32(v)
-			p.Fill(ui.Rect{X: x, Y: top - track/2, W: track, H: foot - top + track}, ui.RGBA(255, 255, 255, 0.2), track/2)
-			p.Fill(ui.Rect{X: x, Y: y, W: track, H: foot - y + track/2}, vid.accent, track/2)
-			p.Fill(ui.Rect{X: r.X + (r.W-knob)/2, Y: y - knob/2, W: knob, H: knob}, white, knob/2)
-		})
-	}, &a.split.volumeRect)
-	if !open && a.split.menu == sideMenuVolume {
+	})
+	switch {
+	case open:
+		a.split.menu = sideMenuVolume
+	case a.split.menu == sideMenuVolume:
 		a.split.menu = sideMenuNone
 	}
 }
 
 // sideSeekBar is the side player's progress across the pane: a click or a
-// drag seeks there, the time under the pointer above it, and the bar's clock
+// drag seeks there, the frame and time under the pointer above it, and the bar's clock
 // follows the drag.
 func (a *app) sideSeekBar(c *ui.Context, sp sidePlay) {
 	bar := ui.Box(c.Key("split-side-seek")).Height(18).Margin(2, 12, 0, 12).Cursor(ui.CursorPointer).Label(tl("副栏进度"))
@@ -434,13 +406,15 @@ func (a *app) sideSeekBar(c *ui.Context, sp sidePlay) {
 		return
 	}
 	bar.Children(func() {
-		tip := clock(time.Duration(float64(sp.dur) * float64(pointer)))
-		tipW := sideTextW(tip, 11.5) + 16
-		x := max(0, min(w-tipW, w*pointer-tipW/2)) // within the bar, so within the pane
-		ui.Box(c.Key("split-side-seek-tip")).Absolute().Bottom(22).Left(x).Width(tipW).Height(22).Radius(6).Center().
-			Background(ui.Hex("#2b2b2e")).Border(0.5, ui.RGBA(255, 255, 255, 0.14)).PassThrough().Children(func() {
-			ui.Text(c, tl(tip)).FontSize(11.5).FontWeight(600).FontFeatures("tnum").TextColor(white).SingleLine()
-		})
+		at := time.Duration(float64(sp.dur) * float64(pointer))
+		var (
+			im *images
+			fr *media.Frames
+		)
+		if sp.frames != nil {
+			im, fr = sp.frames(at)
+		}
+		seekTip(c, im, fr, w, pointer, at, clock(at))
 	})
 }
 
@@ -465,9 +439,14 @@ func (a *app) sideDanmaku(c *ui.Context, sp sidePlay, stage ui.Rect) {
 func (a *app) hgSideQualities(hp *hgPlayer) func() []sideOption {
 	return func() []sideOption {
 		shown := hp.qualityShown()
+		display := hp.qualityDisplayLabel()
 		var out []sideOption
 		for _, q := range hp.qualityOptions() {
-			out = append(out, sideOption{label: q, on: strings.EqualFold(q, shown), pick: func() { a.hgSetQuality(q) }})
+			itemLabel := q
+			if q == "智能" && shown == "智能" {
+				itemLabel = display
+			}
+			out = append(out, sideOption{label: itemLabel, on: strings.EqualFold(q, shown), pick: func() { a.hgSetQuality(q) }})
 		}
 		return out
 	}
