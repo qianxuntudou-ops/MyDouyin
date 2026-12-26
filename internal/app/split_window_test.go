@@ -11,6 +11,7 @@ import (
 	"douyin/internal/bili"
 	"douyin/internal/hg"
 	"douyin/internal/hub"
+	"douyin/internal/dy"
 	livepkg "douyin/internal/live"
 )
 
@@ -67,6 +68,10 @@ func (s *splitWinTestLiveService) CanSendDanmaku(livepkg.Platform) bool { return
 
 func (s *splitWinTestLiveService) SendDanmaku(context.Context, livepkg.Platform, string, string) (livepkg.DanmakuMsg, error) {
 	return livepkg.DanmakuMsg{}, nil
+}
+
+func (s *splitWinTestLiveService) Hot(context.Context, livepkg.Platform) dy.Pager[livepkg.SearchRoom] {
+	return func() ([]livepkg.SearchRoom, error) { return nil, nil }
 }
 
 func (s *splitWinTestLiveService) AccountFollows(context.Context) []livepkg.AccountFollows { return nil }
@@ -300,8 +305,8 @@ func TestSplitWindowControlsShortcutsIndependentAudioSwapDockModalIsolationAndCl
 	a.setSideVolume(0.8, false)
 	secT.Key(0, ui.KeyDown)
 	secT.Frame()
-	if a.split.sideMuted || math.Abs(a.sideVolume()-0.7) > 1e-6 {
-		t.Fatalf("after KeyDown: sideMuted=%v sideVolume=%v, want (false, 0.7)", a.split.sideMuted, a.sideVolume())
+	if a.split.sideMuted || math.Abs(a.sideVolume()-0.75) > 1e-6 {
+		t.Fatalf("after KeyDown: sideMuted=%v sideVolume=%v, want (false, 0.75)", a.split.sideMuted, a.sideVolume())
 	}
 	if math.Abs(a.volume-0.8) > 1e-6 {
 		t.Fatalf("main volume changed to %v, want 0.8", a.volume)
@@ -314,13 +319,13 @@ func TestSplitWindowControlsShortcutsIndependentAudioSwapDockModalIsolationAndCl
 	}
 	secT.Wheel(stageRect.X+stageRect.W/2, stageRect.Y+stageRect.H/2, 0, 120)
 	secT.Frame()
-	if math.Abs(a.sideVolume()-0.6) > 1e-6 || math.Abs(a.volume-0.8) > 1e-6 {
-		t.Fatalf("after wheel: sideVolume=%v mainVolume=%v, want (0.6, 0.8)", a.sideVolume(), a.volume)
+	if math.Abs(a.sideVolume()-0.7) > 1e-6 || math.Abs(a.volume-0.8) > 1e-6 {
+		t.Fatalf("after wheel: sideVolume=%v mainVolume=%v, want (0.7, 0.8)", a.sideVolume(), a.volume)
 	}
 
 	a.volumeStepPct = 3
 	secT.Key(ui.Shift, ui.KeyEqual)
-	if a.sideVolume() != .63 || a.volume != .8 {
+	if a.sideVolume() != .73 || a.volume != .8 {
 		t.Fatalf("3%% step: side=%g main=%g", a.sideVolume(), a.volume)
 	}
 

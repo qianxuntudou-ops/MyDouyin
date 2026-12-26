@@ -71,6 +71,10 @@ func (n *nowPlayingShown) hostOrDefault() nowPlayingHost {
 // view runs it each frame; what changes playback while no frame comes, as
 // Ximalaya in the tray, runs it too.
 func (a *app) syncNowPlaying() {
+	if len(a.hostApp().windows) > 0 && a.mediaWindow() != a {
+		a.dropNowPlaying()
+		return
+	}
 	n := &a.nowPlaying
 	host := n.hostOrDefault()
 	if a.systemMediaControlsOff {
@@ -229,6 +233,9 @@ func (a *app) setSystemMediaControls(on bool) {
 // shortVideoSession is the Douyin or TikTok video showing: the feed's, or
 // a search result playing in the single-column list (#744).
 func (a *app) shortVideoSession() (mediaSession, bool) {
+	if ms, ok := a.dyMusicSession(); ok {
+		return ms, true
+	}
 	s, inline := a.searchInline, a.searchInline != nil
 	if !inline {
 		s = a.shownVideo()

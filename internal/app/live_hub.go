@@ -257,6 +257,7 @@ type liveService interface {
 	CanSendDanmaku(platform livepkg.Platform) bool
 	SendDanmaku(ctx context.Context, platform livepkg.Platform, roomID, text string) (livepkg.DanmakuMsg, error)
 	AccountFollows(ctx context.Context) []livepkg.AccountFollows
+	Hot(ctx context.Context, platform livepkg.Platform) dy.Pager[livepkg.SearchRoom]
 }
 
 // liveApp holds all runtime state for MyLive (modeLive).
@@ -357,6 +358,8 @@ type liveApp struct {
 	discoverVerifiedKw string
 	discoverResults    []livepkg.SearchRoom
 	discoverList       ui.ListState
+
+	hot liveHot // live_hot_1494.go
 
 	// Drag-to-partition state
 	drag liveChanDragTrack
@@ -487,13 +490,29 @@ func formatCookiePairs(list []dy.Cookie) (string, bool) {
 	return strings.Join(parts, "; "), true
 }
 
+// huyaChatCookies are the cookies of a saved 虎牙 login that www.huya.com's own
+// page would send now. The web login saves every *.huya.com host's, some under
+// one name with other values, and Huya checks the whole string a chat message
+// carries (#1564). Pasted ones without a domain stay.
+func huyaChatCookies(list []dy.Cookie, now time.Time) []dy.Cookie {
+	return slices.DeleteFunc(slices.Clone(list), func(ck dy.Cookie) bool {
+		domain := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ck.Domain), "."))
+		return domain != "" && domain != "huya.com" && domain != "www.huya.com" || ck.Expires > 0 && ck.Expires <= now.Unix()
+	})
+}
+
 func (l *liveApp) reloadDiskCookies(a *app) {
 	var hyStr, dyuStr string
 	var hyIn, dyuIn bool
 	var dyuAt time.Time
 	if p := a.liveCookiePath(livepkg.PlatformHuya); p != "" {
 		if b, err := os.ReadFile(p); err == nil {
-			hyStr, hyIn = parseCookieHeaderFromBytes(b)
+			var list []dy.Cookie
+			if json.Unmarshal(b, &list) == nil { // as liveSaveCookies writes it
+				hyStr, hyIn = formatCookiePairs(huyaChatCookies(list, time.Now()))
+			} else {
+				hyStr, hyIn = parseCookieHeaderFromBytes(b)
+			}
 		}
 	}
 	if p := a.liveCookiePath(livepkg.PlatformDouyu); p != "" {
@@ -568,6 +587,10 @@ func (a *app) liveLoggedInCount(l *liveApp) int {
 // ensureLive lazily constructs the MyLive singleton backed by *livehub.Hub.
 func (a *app) ensureLive() *liveApp {
 	if a.ml != nil {
+		return a.ml
+	}
+	if a.host != nil {
+		a.ml = a.browserNewLiveInstance()
 		return a.ml
 	}
 	l := a.newLiveGrid()
@@ -699,6 +722,16 @@ func (a *app) liveEnsureActiveLoaded() {
 	l := a.ensureLive()
 	wasSuspended := l.modeSuspended
 	l.modeSuspended = false
+	if !l.discoverOpen && !l.hot.open {
+		if l.initialLoaded {
+			a.landInstance(l)
+		} else {
+			a.startInstance(l)
+		}
+		if l.hot.open { // 启动页, or 我的订阅 is hidden
+			a.liveReloadHot(l)
+		}
+	}
 	if !l.initialLoaded {
 		l.initialLoaded = true
 		if a.liveWantsStatusPoll(l) {
@@ -875,7 +908,7 @@ func (a *app) liveEscape() bool {
 		l.leaveDiscover()
 		return true
 	}
-	if a.theater || a.fullScreen() {
+	if a.enlarged() {
 		a.liveExitFullScreen()
 		return true
 	}
@@ -1838,20 +1871,21 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 
 		// 2. Single Filter Bar: Official Platform Pills + Group Pills
 		ui.Column(c.Key("live-filter-sec")).Padding(8, 10).Gap(7).Children(func() {
+			if !l.discoverOpen {
+				a.liveListTabs(c, l)
+			}
 			ui.Row(c.Key("live-plat-pills")).Gap(3.5).Wrap().Children(func() {
 				liveFilterChip(c, "pf:all", nil, "全部", l.platformFilter == "", pal.accent, func() {
-					l.platformFilter = ""
-					if l.discoverOpen && l.discoverKeyword != "" {
-						a.liveRunSearch(l.discoverKeyword)
-					}
+					a.livePlatformPicked(l, "")
 				})
+				hidden := a.modeDockLayout(modeLive, modeDockCatalogs[modeLive])
 				for _, p := range liveFilterPlatforms {
+					if hidden.isHidden(livePlatformDockID(p), nil) {
+						continue
+					}
 					plat := p
 					liveFilterChip(c, "pf:"+string(plat), livePlatformLogo(plat), livePlatformLabel(plat), l.platformFilter == plat, livePlatformColor(plat), func() {
-						l.platformFilter = plat
-						if l.discoverOpen && l.discoverKeyword != "" {
-							a.liveRunSearch(l.discoverKeyword)
-						}
+						a.livePlatformPicked(l, plat)
 					})
 				}
 			})
@@ -1859,18 +1893,28 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 			if l.discoverOpen {
 				ui.Row(c.Key("live-discover-bar")).Height(26).AlignItems(ui.Center).Gap(6).Children(func() {
 					ui.Icon(c, iconSearch).Size(12, 12).TextColor(pal.accent)
-					rawText(c, l.discoverKeyword).FontSize(12).FontWeight(600).TextColor(pal.strong).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+					rawText(c, l.discoverKeyword).FontSize(12).FontWeight(boldWeight(600)).TextColor(pal.strong).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+					back := onOff(l.hot.open, "返回热门", "返回订阅")
 					backBtn := ui.ButtonBase(c.Key("live-discover-close")).Row().Height(24).PaddingX(8).Gap(4).Radius(6).
 						AlignItems(ui.Center).FocusRing(false).Background(pal.pillBg).Border(1, pal.pillBorder).
-						Label(tl("返回订阅"))
+						Label(tl(back))
 					if backBtn.Hovered() {
 						backBtn.Background(pal.pillHoverBg)
 					}
 					backBtn.Children(func() {
-						ui.Text(c, tl("返回订阅")).FontSize(11.5).TextColor(pal.text).SingleLine()
+						ui.Text(c, tl(back)).FontSize(11.5).TextColor(pal.text).SingleLine()
 					})
 					if backBtn.Clicked() {
 						l.leaveDiscover()
+					}
+				})
+				return
+			}
+			if l.hot.open {
+				ui.Row(c.Key("live-hot-bar")).Height(24).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, tl("各平台正在热播，点击即看")).FontSize(11.5).TextColor(pal.muted).SingleLine().Grow(1).Shrink(1).MinWidth(0)
+					if iconButton(c.Key("live-hot-refresh"), iconRefresh, 12, pal.muted, "刷新热门直播").Clicked() {
+						a.liveReloadHot(l)
 					}
 				})
 				return
@@ -1923,7 +1967,7 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 							})
 						}
 						btn.Children(func() {
-							ui.Text(c, tl(grp)).FontSize(11).FontWeight(onOff(active, 600, 500)).
+							ui.Text(c, tl(grp)).FontSize(11).FontWeight(boldWeight(onOff(active, 600, 500))).
 								TextColor(onOff(active, pal.accent, pal.text)).SingleLine()
 						})
 						if btn.Clicked() {
@@ -1987,10 +2031,10 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 					Label(tl("仅看开播"))
 				onlyBtn.Children(func() {
 					ui.Box(c).Size(6, 6).Radius(3).Background(onOff(liveNow > 0, ui.Hex("#10b981"), pal.faint))
-					ui.Text(c, tl(fmt.Sprintf("开播 %d/%d", liveNow, total))).FontSize(11.5).FontWeight(600).
+					ui.Text(c, tl(fmt.Sprintf("开播 %d/%d", liveNow, total))).FontSize(11.5).FontWeight(boldWeight(600)).
 						TextColor(onOff(l.onlyLive, ui.Hex("#10b981"), pal.text)).SingleLine()
 					if l.onlyLive {
-						ui.Text(c, tl("仅看开播")).FontSize(10.5).FontWeight(600).TextColor(ui.Hex("#10b981")).SingleLine()
+						ui.Text(c, tl("仅看开播")).FontSize(10.5).FontWeight(boldWeight(600)).TextColor(ui.Hex("#10b981")).SingleLine()
 					}
 				})
 				if onlyBtn.Clicked() {
@@ -2028,7 +2072,7 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 				}
 				popBtn.Children(func() {
 					ui.Icon(c, iconExternalWindow).Size(11.5, 11.5).TextColor(pal.accent)
-					ui.Text(c, tl("弹出副窗")).FontSize(11).FontWeight(600).TextColor(pal.text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+					ui.Text(c, tl("弹出副窗")).FontSize(11).FontWeight(boldWeight(600)).TextColor(pal.text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 				})
 				if popBtn.Clicked() {
 					a.openSplitWindow(modeLive)
@@ -2041,6 +2085,8 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 		// 3. Scrollable Shelf: Live Cross-Platform Search Results OR Followed Channels
 		if l.discoverOpen {
 			a.liveDiscoverShelf(c, l)
+		} else if l.hot.open {
+			a.liveHotShelf(c, l)
 		} else {
 			a.liveAccountNotices(c, l)
 			channels := l.filteredChannels()
@@ -2060,7 +2106,7 @@ func (a *app) liveSidebar(c *ui.Context, l *liveApp) {
 						emptyTitle = "没有匹配的订阅直播间"
 						emptySub = "按回车搜索直播，或粘贴频道链接"
 					}
-					ui.Text(c, tl(emptyTitle)).FontSize(13.5).FontWeight(600).TextColor(pal.muted).TextAlign(ui.Center)
+					ui.Text(c, tl(emptyTitle)).FontSize(13.5).FontWeight(boldWeight(600)).TextColor(pal.muted).TextAlign(ui.Center)
 					ui.Text(c, tl(emptySub)).FontSize(12).TextColor(pal.faint).TextAlign(ui.Center).MaxLines(3)
 					if activeFilterKw != "" {
 						if ui.Button(c.Key("live-empty-search-all"), tl("搜索全网直播")).Clicked() {
@@ -2155,7 +2201,7 @@ func (a *app) liveDiscoverDouyinNotice(c *ui.Context, l *liveApp) {
 			Shrink(0).FocusRing(false).Background(pal.accent.Alpha(0.18)).Border(1, pal.accent.Alpha(0.5)).
 			Label(tl(actLbl))
 		actBtn.Children(func() {
-			ui.Text(c, tl(actLbl)).FontSize(11).FontWeight(600).TextColor(pal.accent).SingleLine()
+			ui.Text(c, tl(actLbl)).FontSize(11).FontWeight(boldWeight(600)).TextColor(pal.accent).SingleLine()
 		})
 		if actBtn.Clicked() {
 			kw := l.discoverKeyword
@@ -2181,7 +2227,7 @@ func (a *app) liveDiscoverShelf(c *ui.Context, l *liveApp) {
 	a.liveDiscoverDouyinNotice(c, l)
 	if len(l.discoverResults) == 0 {
 		ui.Column(c.Key("live-disc-empty")).Grow(1).Center().Padding(20).Gap(6).Children(func() {
-			ui.Text(c, tl("未找到相关直播间")).FontSize(13.5).FontWeight(600).TextColor(pal.muted)
+			ui.Text(c, tl("未找到相关直播间")).FontSize(13.5).FontWeight(boldWeight(600)).TextColor(pal.muted)
 			msg := "尝试换个关键词，或切换上方平台筛选"
 			if l.discoverErr != "" {
 				msg = l.discoverErr
@@ -2265,11 +2311,15 @@ func (a *app) liveDiscoverRow(c *ui.Context, l *liveApp, rm livepkg.SearchRoom) 
 			Drag(dragPayload).ContextMenu(a.liveRoomMenu(dragPayload))
 		a.browserCardInput(openBtn, openInTab)
 		openBtn.Children(func() {
-			livePlatformIconTile(c, rm.Platform, isLive)
+			if l.hot.open && !l.discoverOpen {
+				liveRoomThumb(c, l, rm)
+			} else {
+				livePlatformIconTile(c, rm.Platform, isLive)
+			}
 
 			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-					rawText(c, firstNonEmptyStr(rm.Anchor, rm.Title)).FontSize(12.5).FontWeight(600).
+					rawText(c, firstNonEmptyStr(rm.Anchor, rm.Title)).FontSize(12.5).FontWeight(boldWeight(600)).
 						TextColor(onOff(isLive || playing, pal.strong, pal.muted)).
 						SingleLine().Grow(1).Shrink(1).MinWidth(0)
 					if heat := formatLiveViewerCount(rm.Online, rm.OnlineText); heat != "" && isLive {
@@ -2360,7 +2410,7 @@ func (a *app) liveChannelRow(c *ui.Context, l *liveApp, ch livepkg.Channel) {
 				saveBtn := ui.ButtonBase(c.Key("chan-edit-save:" + ch.ID)).Height(26).PaddingX(11).Radius(6).Center().
 					Shrink(0).FocusRing(false).Background(pal.accent).Label(tl("保存"))
 				saveBtn.Children(func() {
-					ui.Text(c, tl("保存")).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
+					ui.Text(c, tl("保存")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(white).SingleLine()
 				})
 				if saveBtn.Clicked() {
 					a.liveSaveChannelEdit(l, ch.ID)
@@ -2401,7 +2451,7 @@ func (a *app) liveChannelRow(c *ui.Context, l *liveApp, ch livepkg.Channel) {
 					if ch.Pinned {
 						ui.Icon(c, iconPinFilled).Size(10, 10).TextColor(pal.accent)
 					}
-					rawText(c, ch.Name).FontSize(12.5).FontWeight(600).
+					rawText(c, ch.Name).FontSize(12.5).FontWeight(boldWeight(600)).
 						TextColor(onOff(st.State == livepkg.StateOffline && !playing, pal.muted, pal.strong)).
 						SingleLine().Grow(1).Shrink(1).MinWidth(0)
 				})
@@ -2411,7 +2461,7 @@ func (a *app) liveChannelRow(c *ui.Context, l *liveApp, ch livepkg.Channel) {
 				}
 				ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 					if ch.FromAccount {
-						ui.Text(c, tl("账号关注")).FontSize(10.5).FontWeight(600).TextColor(pal.accent).SingleLine().Shrink(0)
+						ui.Text(c, tl("账号关注")).FontSize(10.5).FontWeight(boldWeight(600)).TextColor(pal.accent).SingleLine().Shrink(0)
 						ui.Text(c, "·").FontSize(10.5).TextColor(pal.faint)
 					} else if ch.Group != "" && ch.Group != "全部" {
 						ui.Text(c, tl(ch.Group)).FontSize(10.5).TextColor(pal.faint).SingleLine()
@@ -2452,7 +2502,7 @@ func (a *app) liveChannelRow(c *ui.Context, l *liveApp, ch livepkg.Channel) {
 		} else {
 			switch {
 			case playing:
-				ui.Text(c, tl("播放中")).FontSize(10.5).FontWeight(600).TextColor(pal.accent).SingleLine().Shrink(0)
+				ui.Text(c, tl("播放中")).FontSize(10.5).FontWeight(boldWeight(600)).TextColor(pal.accent).SingleLine().Shrink(0)
 			case isLive:
 				ui.Text(c, tl("直播中")).FontSize(10.5).FontWeight(500).TextColor(ui.Hex("#10b981")).SingleLine().Shrink(0)
 			case isReplay:
@@ -2494,7 +2544,7 @@ func liveFilterChip(c *ui.Context, key string, logo *ui.Bitmap, label string, ac
 		if logo != nil {
 			ui.Image(c, logo).Size(13, 13).Fit(ui.Contain)
 		}
-		ui.Text(c, tl(label)).FontSize(11).FontWeight(onOff(active, 600, 500)).
+		ui.Text(c, tl(label)).FontSize(11).FontWeight(boldWeight(onOff(active, 600, 500))).
 			TextColor(onOff(active, accent, pal.text)).SingleLine()
 	})
 	if b.Clicked() {
@@ -2515,7 +2565,7 @@ func (a *app) liveConfirmBtn(c *ui.Context, l *liveApp, key string, icon *ui.SVG
 		c.After(left)
 		b.PaddingX(7).Background(douyinAccent).Label(tl("确认删除")).Tooltip(tl("再点一次确认删除"))
 		b.Children(func() {
-			ui.Text(c, tl("确认")).FontSize(10.5).FontWeight(700).TextColor(white).SingleLine()
+			ui.Text(c, tl("确认")).FontSize(10.5).FontWeight(boldWeight(700)).TextColor(white).SingleLine()
 		})
 	} else {
 		b.Width(size).Label(tl(label)).Tooltip(tl(label))

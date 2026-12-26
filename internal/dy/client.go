@@ -60,6 +60,7 @@ type Client struct {
 	// instead of repeatedly poking the more strictly rate-limited general endpoint.
 	generalVerifyUntil atomic.Int64
 	replyCooldown      time.Duration
+	writeRetryDelay    time.Duration
 	nowFunc            func() time.Time
 
 	liveTTWIDMu  sync.Mutex
@@ -149,19 +150,22 @@ type Video struct {
 	Ad               bool   // Douyin marks it a paid ad (is_ads): 千川's 带货 promotions, games' and apps' ads
 	Commerce         bool   // 挂车带货 or 商单 without is_ads: a product anchor, promotions, 星图 (#909)
 	Created          time.Time
-	Place            string // the region Douyin shows it was posted from (IP属地), as 广东; "" where the list names none
-	Pinned           bool   // the author pinned it atop their posts
+	WatchedAt        time.Time `json:"-"` // when the user last watched it, in History's list; zero in others
+	Place            string    // the region Douyin shows it was posted from (IP属地), as 广东; "" where the list names none
+	Pinned           bool      // the author pinned it atop their posts
 
 	Liked, Saved bool // whether the user logged in has liked it and saved it (收藏)
 	Recommended  bool // whether the user logged in has recommended it to friends
 
 	AwemeType int         // Douyin's aweme_type: 0 a video, 68 (legacy 2) a 图文 post; the writes about it pass it on
 	Album     *PhotoAlbum // a 图文 post's pictures and music; nil for a video or a live room
+	Music     Music       // its sound, to hear alone or save; no ID where the list does not say
 
 	Qualities []Quality       // the definitions to choose from, finest first; PlayURL is Douyin's 智能 pick
 	Subtitles []SubtitleTrack // optional WebVTT caption tracks (e.g. TikTok subtitleInfos)
 
 	CommentSearch SearchPrompt // the 大家都在搜 word Douyin shows atop the video's comments, if any
+	SearchWords   []string     // every word Douyin suggests searching beside the video, 大家都在搜 first
 
 	Mentions []Mention // the @某人 in Desc that Douyin names, each with their sec_uid
 
@@ -291,8 +295,8 @@ type SubtitleTrack struct {
 	Original bool   // true when this track is the video's original spoken-language caption
 }
 
-// Quality is a video stream with audio. Resolutions above 1080P can use
-// HEVC MP4 when the machine has a decoder (#127).
+// Quality is a video stream with audio, the best Douyin gives of its
+// resolution: HEVC MP4 only when the machine has a decoder (#127).
 type Quality struct {
 	Name       string
 	URL        string
@@ -1179,34 +1183,39 @@ func notJSON(path string, h http.Header, b []byte) error {
 // CheckLogin asks Douyin over HTTP whether cs holds a live login, without
 // opening a browser page. A non-nil error means the check was inconclusive.
 func (c *Client) CheckLogin(cs []Cookie) (bool, error) {
+	u, err := c.LoginOwner(cs)
+	return u.ID != "", err
+}
+
+// LoginOwner is CheckLogin telling whose login cs holds: the zero User for
+// one that is over.
+func (c *Client) LoginOwner(cs []Cookie) (User, error) {
 	b, err := c.callWithLogin(loginFromCookies(cs), "GET", "/aweme/v1/web/user/profile/self/", "", "")
 	if err != nil {
-		return false, err
+		return User{}, err
 	}
 	if len(b) == 0 {
 		log.Print("dy: empty login check reply")
-		return false, errors.New("dy: empty login check reply")
+		return User{}, errors.New("dy: empty login check reply")
 	}
 	var r struct {
 		Code *int `json:"status_code"`
-		User *struct {
-			SecUID string `json:"sec_uid"`
-		} `json:"user"`
+		User profile
 	}
 	if err := json.Unmarshal(b, &r); err != nil {
-		return false, err
+		return User{}, err
 	}
 	if r.Code == nil {
-		return false, errors.New("dy: login check missing status_code")
+		return User{}, errors.New("dy: login check missing status_code")
 	}
 	switch {
-	case *r.Code == 0 && r.User != nil && r.User.SecUID != "":
-		return true, nil
-	case *r.Code == 8 || (*r.Code == 0 && (r.User == nil || r.User.SecUID == "")):
-		return false, nil
+	case *r.Code == 0 && r.User.SecUID != "":
+		return r.User.user(), nil
+	case *r.Code == 8 || *r.Code == 0:
+		return User{}, nil
 	default:
 		log.Printf("dy: login check status %d", *r.Code)
-		return false, fmt.Errorf("dy: login check status %d", *r.Code)
+		return User{}, fmt.Errorf("dy: login check status %d", *r.Code)
 	}
 }
 
@@ -1221,17 +1230,21 @@ var ErrVerify = errors.New("抖音要求先完成验证")
 // VerifyError is ErrVerify with the read Douyin held back, as a page asks
 // it: fetched from a Douyin page the user can see, it brings the
 // verification up there to pass (#761).
-type VerifyError struct{ URL string }
+type VerifyError struct {
+	URL string
+	// Headers sign the read for a page without keys of its own (pageGuard).
+	Headers map[string]string
+}
 
 func (e *VerifyError) Error() string { return ErrVerify.Error() }
 func (e *VerifyError) Unwrap() error { return ErrVerify }
 
 // heldBack names the read in an ErrVerify.
-func heldBack(err error, path, query string) error {
+func (c *Client) heldBack(err error, path, query string) error {
 	if _, ok := errors.AsType[*VerifyError](err); ok || !errors.Is(err, ErrVerify) {
 		return err
 	}
-	return &VerifyError{URL: "https://www.douyin.com" + pagePath(path, query)}
+	return &VerifyError{URL: "https://www.douyin.com" + pagePath(path, query), Headers: c.pageGuard(path)}
 }
 
 type addr struct {
@@ -1242,16 +1255,15 @@ type addr struct {
 }
 
 type qualityClass struct {
-	name      string
-	minShort  int
-	minLong   int
-	allowH265 bool
+	name     string
+	minShort int
+	minLong  int
 }
 
 var qualityClasses = []qualityClass{
-	{name: "8K", minShort: 4320, minLong: 7680, allowH265: true},
-	{name: "4K", minShort: 2000, minLong: 3840, allowH265: true},
-	{name: "2K", minShort: 1400, minLong: 2560, allowH265: true},
+	{name: "8K", minShort: 4320, minLong: 7680},
+	{name: "4K", minShort: 2000, minLong: 3840},
+	{name: "2K", minShort: 1400, minLong: 2560},
 	{name: "1080P", minShort: 1080},
 	{name: "720P", minShort: 720},
 	{name: "540P", minShort: 540},
@@ -1270,11 +1282,13 @@ func matchQualityClass(w, h int) (qualityClass, bool) {
 // playURL is the address of an H.264 stream with audio for 智能, plus the
 // selectable definitions (8K through 540P). The top play_addr can
 // be 1080p and 100 MB+ for a long video, so 智能 picks the smallest H.264 mp4
-// of at least 540p; dash gears have no audio. 2K and up accept muxed H.265 mp4
-// when no H.264 gear exists for that resolution and hevc says this machine
-// decodes it: without a decoder Windows fails it with 0xc00d5212 (#127).
-// The App's gears are H.265 throughout, with play_addr its one H.264 stream:
-// there every definition takes H.265, and play_addr is its own definition.
+// of at least 540p; dash gears have no audio. A definition someone chose is
+// its best gear instead: a low_720_0 has as little as 0.4 of normal_720_0's
+// bitrate, and 50 kbps of sound for its 128 (#1313). That is the largest
+// H.264 one, or a muxed H.265 one that is larger still, or the only one,
+// where hevc says this machine decodes it: without a decoder Windows fails it
+// with 0xc00d5212 (#127). The App's gears are H.265 throughout, with
+// play_addr its one H.264 stream, which is its own definition.
 func playURL(top addr, gears []struct {
 	Name   string `json:"gear_name"`
 	H265   int    `json:"is_h265"`
@@ -1288,12 +1302,6 @@ func playURL(top addr, gears []struct {
 			}
 		}
 		return ""
-	}
-	smaller := func(cand, have addr) bool {
-		if have.Size == 0 {
-			return cand.Size > 0
-		}
-		return cand.Size > 0 && cand.Size < have.Size
 	}
 	onlyHEVC := len(gears) > 0
 	for _, g := range gears {
@@ -1318,11 +1326,11 @@ func playURL(top addr, gears []struct {
 			if bestSize == 0 || (g.Addr.Size > 0 && g.Addr.Size < bestSize) {
 				best, bestSize = g.Addr, g.Addr.Size
 			}
-			if have, exists := h264ByClass[cl.name]; !exists || smaller(g.Addr, have) {
+			if have, exists := h264ByClass[cl.name]; !exists || g.Addr.Size > have.Size {
 				h264ByClass[cl.name] = g.Addr
 			}
-		} else if hevc && (cl.allowH265 || onlyHEVC) && g.Format == "mp4" {
-			if have, exists := h265ByClass[cl.name]; !exists || smaller(g.Addr, have) {
+		} else if hevc && g.Format == "mp4" {
+			if have, exists := h265ByClass[cl.name]; !exists || g.Addr.Size > have.Size {
 				h265ByClass[cl.name] = g.Addr
 			}
 		}
@@ -1334,10 +1342,11 @@ func playURL(top addr, gears []struct {
 		}
 	}
 	for _, cl := range qualityClasses {
-		if a, ok := h264ByClass[cl.name]; ok {
-			pu := find(a)
-			qs = append(qs, Quality{Name: cl.name, URL: pu, Size: a.Size, BackupURLs: playBackupURLs(a, pu)})
-		} else if a, ok := h265ByClass[cl.name]; ok {
+		a, ok := h264ByClass[cl.name]
+		if h265, has := h265ByClass[cl.name]; has && (!ok || h265.Size > a.Size) {
+			a, ok = h265, true
+		}
+		if ok {
 			pu := find(a)
 			qs = append(qs, Quality{Name: cl.name, URL: pu, Size: a.Size, BackupURLs: playBackupURLs(a, pu)})
 		}
@@ -1386,10 +1395,7 @@ type aweme struct {
 			} `json:"bit_rate"`
 		} `json:"video"`
 	} `json:"images"` // a 图文 post's pictures
-	Music *struct {
-		Title   string
-		PlayURL addr `json:"play_url"`
-	} `json:"music"`
+	Music      *rawMusic `json:"music"`
 	AlbumMusic *struct {
 		Begin  int `json:"begin_time"` // ms
 		End    int `json:"end_time"`
@@ -1541,6 +1547,24 @@ func (a aweme) commentSearchPrompt() SearchPrompt {
 	return fallback
 }
 
+// searchWords are the words of a's 大家都在搜 and then of its 相关搜索, each
+// once. Other scenes carry no hint and repeat them (read 2026-12-24).
+func (a aweme) searchWords() (out []string) {
+	for _, hint := range []string{searchPromptHint, "相关搜索"} {
+		for _, s := range a.SuggestWords.List {
+			if !strings.Contains(s.Hint, hint) && !(hint == searchPromptHint && s.Scene == "comment_top_rec") {
+				continue
+			}
+			for _, w := range s.Words {
+				if word := strings.TrimSpace(w.Word); word != "" && !slices.Contains(out, word) {
+					out = append(out, word)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // first is an address's first URL, or "".
 func (a addr) first() string {
 	if len(a.URLs) == 0 {
@@ -1603,9 +1627,9 @@ func videos(list []aweme) []Video {
 			Likes: a.Stats.Likes, Comments: a.Stats.Comments, Collects: a.Stats.Collects, Shares: a.Stats.Shares,
 			Cover: a.Video.Cover.first(), Poster: firstNonEmpty(a.Video.Origin.first(), a.Video.Cover.first()), WideCover: a.Video.Wide.first(),
 			Avatar: a.Author.Avatar.first(), Created: time.Unix(a.Created, 0), Place: strings.TrimPrefix(a.Place, "IP属地："),
-			Liked: a.Digged == 1, Saved: a.Saved == 1, Recommended: a.Recommended == 2, Pinned: a.Top == 1, CommentSearch: a.commentSearchPrompt(),
+			Liked: a.Digged == 1, Saved: a.Saved == 1, Recommended: a.Recommended == 2, Pinned: a.Top == 1, CommentSearch: a.commentSearchPrompt(), SearchWords: a.searchWords(),
 			Mentions: a.mentions(), Chapters: a.chapters(), Thumbs: media.BigThumbFrames(a.Video.Thumbs),
-			Commerce: a.commerce()}
+			Commerce: a.commerce(), Music: a.Music.music()}
 		v.CoCreators, v.AuthorRole = a.coCreators()
 		if album := a.album(); album != nil {
 			first := album.Photos[0]
@@ -1796,11 +1820,15 @@ func (c *Client) getJSONOrPageTracked(path, q string, v interface{ code() int })
 	}
 	err = decodeReply(path, b, err, v)
 	if errors.Is(err, ErrNeedLogin) && l.signedIn && !usedPage && c.web != nil {
+		direct := v.code()
 		pb, perr := c.pageGet(path, q)
 		if perr == nil {
 			reflect.ValueOf(v).Elem().SetZero() // nothing of the refusal shows through the page's answer
-			return true, decodeReply(path, pb, nil, v)
+			err = decodeReply(path, pb, nil, v)
+			log.Printf("dy: %s: signed in, but told status %d; the page got status %d", path, direct, v.code())
+			return true, err
 		}
+		log.Printf("dy: %s: signed in, but told status %d; the page got no answer (verification %t)", path, direct, errors.Is(perr, ErrVerify))
 		if v.code() == statusSearchNeedsLogin && errors.Is(perr, ErrVerify) {
 			return true, perr // the page is held back, not signed out: the verification settles it
 		}
@@ -2996,7 +3024,7 @@ func (c *Client) CommentsAt(videoID, target string) Pager[Comment] {
 			id = target
 		}
 		q := fmt.Sprintf("aweme_id=%s&cursor=%d&count=20&item_type=0&insert_ids=%s&whale_cut_token=&cut_version=1&rcFT=", url.QueryEscape(videoID), cursor, url.QueryEscape(id))
-		defer func() { err = heldBack(err, path, q) }()
+		defer func() { err = c.heldBack(err, path, q) }()
 		if err := c.getJSONOrPage(path, q, &r); err != nil {
 			return nil, false, err
 		}
@@ -3020,16 +3048,18 @@ func (c *Client) Replies(videoID, commentID string) Pager[Comment] {
 	return c.RepliesAt(videoID, commentID, "")
 }
 
+const repliesPath = "/aweme/v1/web/comment/list/reply/"
+
 // RepliesAt asks for target within commentID's thread on the first page.
 func (c *Client) RepliesAt(videoID, commentID, target string) Pager[Comment] {
-	const path = "/aweme/v1/web/comment/list/reply/"
+	const path = repliesPath
 	cursor := 0
 	return pager(func() (_ []Comment, _ bool, err error) {
 		q := fmt.Sprintf("item_id=%s&comment_id=%s&cut_version=1&cursor=%d&count=20&item_type=0", url.QueryEscape(videoID), url.QueryEscape(commentID), cursor)
 		if cursor == 0 && target != "" {
 			q += "&insert_ids=" + url.QueryEscape(target)
 		}
-		defer func() { err = heldBack(err, path, q) }()
+		defer func() { err = c.heldBack(err, path, q) }()
 		var b []byte
 		usedPage := false
 		for try := 0; try < 2 && len(b) == 0; try++ {
@@ -3689,7 +3719,7 @@ func (c *Client) Video(id string) (Video, error) {
 		}
 	}
 	if err != nil {
-		return Video{}, heldBack(err, videoDetailPath, q)
+		return Video{}, c.heldBack(err, videoDetailPath, q)
 	}
 	if r.Aweme == nil {
 		return Video{}, fmt.Errorf("dy: video %s not found", id)
@@ -3826,16 +3856,54 @@ func (c *Client) History() Pager[Video] {
 	return pager(func() ([]Video, bool, error) {
 		var r struct {
 			awemeList
-			Cursor  int64 `json:"max_cursor"`
-			HasMore int   `json:"has_more"`
+			Watched map[string]int64 `json:"aweme_date"` // by video ID, in ms (seen 2026-12-24)
+			Cursor  int64            `json:"max_cursor"`
+			HasMore int              `json:"has_more"`
 		}
 		if err := c.getJSONOrPage("/aweme/v1/web/history/read/", fmt.Sprintf("max_cursor=%d&count=20", cursor), &r); err != nil {
 			return nil, false, err
 		}
 		more := r.HasMore != 0 && r.Cursor != cursor
 		cursor = r.Cursor
-		return videos(r.List), more, nil
+		vs := videos(r.List)
+		for i := range vs {
+			if ms := r.Watched[vs[i].ID]; ms > 0 {
+				vs[i].WatchedAt = time.UnixMilli(ms)
+			}
+		}
+		return vs, more, nil
 	})
+}
+
+// WithWatched pages through history, the latest watched first, with more's
+// entries, in the same order, each in its place by WatchedAt. One older than
+// all of a page waits for the page it belongs in, or for the end. A video of
+// no known time keeps its place in history and lets none in before it. more
+// is read as the first page comes.
+func WithWatched(history Pager[Video], more func() []Video) Pager[Video] {
+	var held []Video
+	read := false
+	return func() ([]Video, error) {
+		vs, err := history()
+		if err != nil {
+			return nil, err
+		}
+		if !read {
+			held, read = more(), true
+		}
+		if len(vs) == 0 {
+			vs, held = held, nil
+			return vs, nil
+		}
+		out := make([]Video, 0, len(vs))
+		for _, v := range vs {
+			for !v.WatchedAt.IsZero() && len(held) > 0 && held[0].WatchedAt.After(v.WatchedAt) {
+				out, held = append(out, held[0]), held[1:]
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	}
 }
 
 const (

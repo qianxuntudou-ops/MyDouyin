@@ -167,6 +167,10 @@ struct MediaCard: Hashable, Sendable {
         return measured > 0 ? CGFloat(min(max(measured, 0.5), 2)) : aspect.widthToHeight
     }
 
+    /// A book imported from a file (#1478); the core's `fq.BookRef` names them so. 番茄's voices
+    /// do not read it.
+    var isLocalBook: Bool { source == .fanqie && id.hasPrefix("src:local-txt:") }
+
     /// A 抖音 图文 post, which the short feed shows (#1388).
     var isPhotoPost: Bool { extra["photoCount"] != nil }
 
@@ -244,6 +248,11 @@ enum CardPresentation: Equatable {
 
 extension MediaCard {
     var presentation: CardPresentation { .of(source, aspect: aspect) }
+
+    /// What to search for more like this short video, the likeliest first: Douyin's words, its tags, its author (#1491).
+    var relatedSearches: [String] {
+        (extra["relatedSearches"]?.arrayValue ?? []).compactMap(\.stringValue)
+    }
 
     /// When and where a short video was posted, "2026-12-13 · 广东"; what is unknown is left out (#1467).
     var postedText: String {
@@ -836,15 +845,28 @@ enum LiveGridLayout: String, CaseIterable, Sendable {
 }
 
 /// 跳过广告带货 (#1373), as the desktop has it: whether 推荐 and App 推荐 leave out ads, shopping and sponsored
-/// videos too, and whether 精选 does as well.
+/// videos too, and whether 精选 does as well. 屏蔽关键词 (#1479) go for all three, whatever the rest says.
 struct DouyinAdRules: Hashable, Sendable {
     var skips = false
     var enhanced = false
     var inPicks = false
+    var keywords: [String] = []
 
-    /// Whether the 抖音 list `channelId` leaves `card` out, by the marks the core put on it.
+    /// Adds what was typed, one word or several with commas between them, as the core's CleanKeywords does.
+    mutating func addKeywords(_ typed: String) {
+        for word in typed.components(separatedBy: CharacterSet(charactersIn: ",，、;；\r\n")).map({ $0.trimmingCharacters(in: .whitespaces) })
+        where !word.isEmpty && !keywords.contains(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
+            keywords.append(word)
+        }
+    }
+
+    /// Whether the 抖音 list `channelId` leaves `card` out, by its words and the marks the core put on it.
     func leavesOut(_ card: MediaCard, of channelId: String) -> Bool {
-        guard skips, card.source == .douyin, ["recommend", "app"].contains(channelId) || inPicks && channelId == "picks" else { return false }
+        guard card.source == .douyin, ["recommend", "app", "picks"].contains(channelId) else { return false }
+        if keywords.contains(where: { card.title.range(of: $0, options: .caseInsensitive) != nil || card.author.range(of: $0, options: .caseInsensitive) != nil }) {
+            return true
+        }
+        guard skips, inPicks || channelId != "picks" else { return false }
         return card.extra["ad"]?.boolValue == true || enhanced && card.extra["commerce"]?.boolValue == true
     }
 }
@@ -899,6 +921,15 @@ struct AppSettings: Hashable, Sendable {
     /// How much larger than usual `mode`'s notes and comments are written; 1 for a mode without the setting.
     func textScale(for mode: ModeID) -> CGFloat {
         mode.hasTextSize ? CGFloat(xhsTextPercent) / 100 : 1
+    }
+
+    /// 小红书's 发现 cards, in percent of their usual size (#1450).
+    var xhsBrowsePercent: Int = 100
+    static let xhsBrowsePercents = 50...200
+
+    /// How much larger than usual `mode`'s waterfall shows its cards, with fewer columns to match; 1 for a mode without the setting.
+    func browseScale(for mode: ModeID) -> CGFloat {
+        mode.hasTextSize ? CGFloat(xhsBrowsePercent) / 100 : 1
     }
 }
 

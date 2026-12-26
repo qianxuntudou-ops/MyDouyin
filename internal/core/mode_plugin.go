@@ -193,6 +193,7 @@ type pluginWorkBundle struct {
 }
 
 type pluginPlayMeta struct {
+	counts       plugin.EpisodeCounts
 	title        string
 	posterURL    string
 	contentKind  string
@@ -485,7 +486,7 @@ func (p *pluginMode) shortFeed(ctx context.Context, q FeedQuery) (FeedPage, erro
 		if id == "" {
 			continue
 		}
-		rawCoverURL := adaptFirst(it.Card.PosterURL, it.Card.BackdropURL)
+		rawCoverURL := p.posterURL(it.Card)
 		items = append(items, MediaCard{
 			Source:      p.mode,
 			ID:          id,
@@ -730,6 +731,10 @@ func (p *pluginMode) comicImageURL(ticket string) string {
 	return base + "/api/v1/modes/" + string(p.mode) + "/comic/image?" + q.Encode()
 }
 
+func (p *pluginMode) posterURL(card plugin.CatalogCard) string {
+	return adaptFirst(p.e.posters.Bind(string(p.mode), card), card.BackdropURL)
+}
+
 func (p *pluginMode) mediaImageURL(raw string) string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -774,7 +779,7 @@ func (p *pluginMode) catalogCard(c plugin.CatalogCard) MediaCard {
 	if isFeed {
 		subtitle = adaptFirst(c.Remarks, pluginCardMeta(c))
 	}
-	rawCoverURL := adaptFirst(c.PosterURL, c.BackdropURL)
+	rawCoverURL := p.posterURL(c)
 	card := MediaCard{
 		Source:      p.mode,
 		ID:          c.ID,
@@ -1236,6 +1241,31 @@ func (p *pluginMode) routeIDForProvider(providerID string) string {
 	return specs[0].ID
 }
 
+// activeRouteID is the route to mark as playing: the one asked for while what
+// opened is its line, else the one naming that line, else none. ResolvePlayable
+// goes on to another line when the asked one fails, and a quality picked is a
+// line too: marking the asked route all the same left it, playing nothing of
+// its own, the one a client would not switch to (#1516).
+func (p *pluginMode) activeRouteID(asked plugin.RouteSpec, quality string, res plugin.ResolvedStream) string {
+	specs := p.routeSpecs()
+	// MyCCTV's routes go by names of its own, which no line carries.
+	named := slices.ContainsFunc(specs, func(sp plugin.RouteSpec) bool {
+		return sp.ProviderID == "direct" || sp.ProviderID != "" && slices.ContainsFunc(res.Lines, func(l plugin.LineOption) bool {
+			return strings.EqualFold(sp.ProviderID, l.ProviderID)
+		})
+	})
+	if quality == "" && asked.ProviderID == "" || res.ProviderID == "" || !named {
+		return asked.ID
+	}
+	for _, sp := range append([]plugin.RouteSpec{asked}, specs...) {
+		if sp.ProviderID != "" && strings.EqualFold(sp.ProviderID, res.ProviderID) ||
+			sp.ProviderID == "direct" && isPluginDirectLine(res.ProviderID, res.Lines) {
+			return sp.ID
+		}
+	}
+	return ""
+}
+
 func (p *pluginMode) routeRefs(activeRouteID string) []RouteRef {
 	specs := p.routeSpecs()
 	out := make([]RouteRef, 0, len(specs))
@@ -1286,7 +1316,7 @@ func (p *pluginMode) Detail(ctx context.Context, q DetailQuery) (Detail, error) 
 			ID:          v.ID,
 			Title:       adaptFirst(v.Title, det.Card.Title, v.ID),
 			Subtitle:    adaptFirst(v.Remarks, v.Season),
-			Cover:       p.mediaImageURL(adaptFirst(v.PosterURL, det.Card.PosterURL, det.Card.BackdropURL)),
+			Cover:       p.mediaImageURL(adaptFirst(v.PosterURL, p.posterURL(det.Card))),
 			CoverFormat: "auto",
 			Aspect:      relAspect,
 			Badge:       adaptFirst(v.Season, "同系列"),
@@ -2283,7 +2313,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 			ResumePositionSec: resumePos,
 			Qualities:         pluginQualities(res),
 			AudioTracks:       pluginAudioTracks(res.AudioTracks, req.AudioTrack),
-			Routes:            p.routeRefs(routeSpec.ID),
+			Routes:            p.routeRefs(p.activeRouteID(routeSpec, strings.TrimSpace(req.Quality), res)),
 			Episodes:          []Episode{},
 			Subtitles:         p.pluginSubtitles(scope, res),
 		}
@@ -2345,7 +2375,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 	realEpID := adaptFirst(res.EpisodeID, epID)
 	title := adaptFirst(card.Title, res.DisplayName, variantID)
 	subtitle := adaptFirst(epTitle, res.DisplayName)
-	rawCoverURL := adaptFirst(card.PosterURL, card.BackdropURL)
+	rawCoverURL := p.posterURL(card)
 	isVert := card.ContentKind == "short_drama" || p.manifest().IsVertical
 	aspectRatio := 16.0 / 9.0
 	if isVert {
@@ -2360,6 +2390,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 	p.rememberPlay(variantID, pluginPlayMeta{
 		title:        title,
 		posterURL:    rawCoverURL,
+		counts:       plugin.EpisodeCounts{Current: bundle.Detail.CurrentEpisodeCount, Total: bundle.Detail.TotalEpisodeCount},
 		contentKind:  card.ContentKind,
 		kindLabel:    card.KindLabel,
 		remarks:      card.Remarks,
@@ -2394,7 +2425,7 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		ResumePositionSec:   resumePos,
 		Qualities:           pluginQualities(res),
 		AudioTracks:         pluginAudioTracks(res.AudioTracks, req.AudioTrack),
-		Routes:              p.routeRefs(routeSpec.ID),
+		Routes:              p.routeRefs(p.activeRouteID(routeSpec, strings.TrimSpace(req.Quality), res)),
 		Episodes:            eps,
 		CurrentEpisodeIndex: idx,
 		Subtitles:           p.pluginSubtitles(scope, res),
@@ -2408,6 +2439,11 @@ func (p *pluginMode) Play(ctx context.Context, scope *PlayScope, req PlayRequest
 		sess.AuthorID, sess.AuthorToken = s.AuthorID, s.AuthorToken
 		sess.AuthorAvatar = p.e.ImageURL(p.mode, s.AuthorAvatar)
 		sess.Actions = p.noteActions(*s)
+		// The note's own text: a phone's swipe player has no detail page to read it on (#1484).
+		if text := pluginDetailDescription(bundle.Detail); text != title {
+			sess.Description = text
+		}
+		sess.PubTime, sess.IPLabel = s.TimeText, s.Location
 	}
 	if p.mode == "radio" {
 		sess.Actions = PlayActions{CanCollect: true, Collected: p.e.hub.IsBookmarked(hubSource(p.mode), variantID)}
@@ -2744,6 +2780,7 @@ func (p *pluginMode) Report(_ context.Context, r ProgressReport) error {
 		DurationSec:  durSec,
 		UpdatedAt:    time.Now().UTC(),
 		Watched:      watched,
+		Counts:       meta.counts,
 	})
 	return hStore.Flush()
 }

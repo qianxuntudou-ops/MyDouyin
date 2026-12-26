@@ -15,6 +15,7 @@ import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonEncoder
@@ -137,6 +138,8 @@ class Mode private constructor(
 }
 
 const val LAYOUT_FEED = "feed"
+const val LAYOUT_WATERFALL = "waterfall"
+const val LAYOUT_TIMELINE = "timeline"
 
 @Serializable
 data class ModeInfo(
@@ -156,6 +159,10 @@ data class ModeInfo(
     val layout: String = "",
 ) {
     val isFeedLayout: Boolean get() = layout.equals(LAYOUT_FEED, ignoreCase = true)
+
+    /** A community of posts (小红书, Instagram, 推特): each work is one post and its comments, not a film (#1484). */
+    val isSocialLayout: Boolean
+        get() = layout.equals(LAYOUT_WATERFALL, ignoreCase = true) || layout.equals(LAYOUT_TIMELINE, ignoreCase = true)
 }
 
 @Serializable
@@ -300,7 +307,7 @@ data class ChannelTab(val id: String, val title: String, val kind: ChannelKind =
 @Serializable
 data class ChannelsResponse(
     val channels: List<ChannelTab> = emptyList(),
-    /** Every tab, hidden ones too, for 设置 to offer; only 抖音 sends it (#753). */
+    /** Every tab, hidden ones too, for 设置 to offer; only 抖音 and MyTV, whose core settings hide tabs, send it (#753). */
     val all: List<ChannelTab> = emptyList(),
 )
 
@@ -400,7 +407,16 @@ data class Detail(
     val canFollow: Boolean = false,
     val followed: Boolean = false,
     val postBody: PostBody? = null,
+    /** The sites that have a title several of MyTV's do, and why none of them opened (#1411). */
+    val sources: List<MediaSource> = emptyList(),
+    val notice: String = "",
 )
+
+/** A title on one of MyTV's sites; [id] is a card id. */
+@Serializable
+data class MediaSource(val id: String, val name: String = "", val note: String = "", val active: Boolean = false) {
+    val label: String get() = listOf(name, note).filter { it.isNotEmpty() }.joinToString(" · ")
+}
 
 @Serializable
 data class PlayRequest(
@@ -793,10 +809,24 @@ data class DownloadItem(
     val bytesTotal: Long = 0,
     val filePath: String = "",
     val fileUrl: String = "",
+    /** The danmaku saved with the file, as [DanmakuInfo.endpoint]; empty when there are none (#1536). */
+    val danmakuEndpoint: String = "",
+    /** The title's episodes, downloaded or not; 0 when unknown. */
+    val totalEpisodes: Int = 0,
+    /** Where the episode was left; 0 at its start, or once [watched] through (#1542). */
+    val positionSec: Int = 0,
+    val durationSec: Int = 0,
+    val watched: Boolean = false,
+    val skipIntroSec: Int = 0,
+    val skipOutroSec: Int = 0,
     val error: String = "",
     val createdAt: String = "",
     val updatedAt: String = "",
 )
+
+/** The seconds left out at either end of each episode of the MyTV title [id] (#1542). */
+@Serializable
+data class TvSkipRule(val id: String, val introSec: Int = 0, val outroSec: Int = 0)
 
 @Serializable
 data class DownloadsResponse(val items: List<DownloadItem> = emptyList())
@@ -889,6 +919,10 @@ val MediaCard.creatorAuthorId: String
 val MediaCard.authorToken: String
     get() = extra["authorToken"]?.jsonPrimitive?.contentOrNull.orEmpty()
 
+/** What to search for more like this short video, the likeliest first: Douyin's words for it, its tags, its author (#1491). */
+val MediaCard.relatedSearches: List<String>
+    get() = (extra["relatedSearches"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+
 /** Proxied avatar URL carried by a user card or a video card's extra metadata. */
 val MediaCard.authorAvatarUrl: String
     get() = if (isUserCard) cover else extra["authorAvatar"]?.jsonPrimitive?.contentOrNull.orEmpty()
@@ -964,7 +998,12 @@ data class HistoryResponse(
     val items: List<MediaCard> = emptyList(),
     /** Every platform with a record, those past the limit included, for 观看记录's filter (#1117). */
     val modes: List<Mode> = emptyList(),
+    /** The platforms whose own history could not be read: only this device's records of them are in [items] (#1515). */
+    val failed: List<HistoryFailure> = emptyList(),
 )
+
+@Serializable
+data class HistoryFailure(val mode: Mode, val message: String = "")
 
 @Serializable
 data class SourceEntry(
@@ -999,6 +1038,21 @@ data class AddSourceResult(
     val kind: String = "",
     val name: String = "",
 )
+
+/** `POST /api/v1/tvbox/sources/import`: pasted text, or a file's, naming any number of subscriptions (#1514). */
+@Serializable
+data class ImportSourcesRequest(val text: String, val name: String = "")
+
+@Serializable
+data class ImportSourcesResult(
+    val added: List<AddSourceResult> = emptyList(),
+    /** Subscriptions there already, or named twice. */
+    val duplicates: Int = 0,
+    val failed: List<ImportSourceFailure> = emptyList(),
+)
+
+@Serializable
+data class ImportSourceFailure(val name: String = "", val message: String = "")
 
 @Serializable
 data class TvboxSources(
@@ -1236,7 +1290,7 @@ enum class TapToPause(val label: String) {
 
 /**
  * What Douyin 推荐 and App 推荐 leave out, as the desktop's rules of the same names do (#1373): 已屏蔽作者's videos,
- * and how far [TvSettings.skipAds] goes.
+ * those with one of [keywords], and how far [TvSettings.skipAds] goes.
  */
 @Serializable
 data class DouyinFilter(
@@ -1245,9 +1299,15 @@ data class DouyinFilter(
     val skipCommerce: Boolean = false,
     /** 精选 as well. */
     val adsInPicks: Boolean = false,
+    /** 屏蔽关键词 (#1479), in 精选 as well. The core splits what was typed at its commas. */
+    val keywords: List<String> = emptyList(),
 ) {
-    fun rejects(card: MediaCard) =
+    fun rejects(card: MediaCard) = hasKeyword(card) ||
         card.source == Mode.DOUYIN && card.authorId.isNotEmpty() && blockedAuthors.any { it.secUid == card.authorId }
+
+    /** One of [keywords] is in the caption, its #话题 included, or in the author's name. */
+    fun hasKeyword(card: MediaCard) = card.source == Mode.DOUYIN &&
+        keywords.any { it.isNotBlank() && (card.title.contains(it, ignoreCase = true) || card.author.contains(it, ignoreCase = true)) }
 }
 
 @Serializable
@@ -1325,6 +1385,8 @@ data class TvSettings(
     val releaseSource: String = "",
     /** The hosts [releaseSource] may be, from the core. */
     val releaseSources: List<String> = emptyList(),
+    /** Plugin-market indexes besides the official one, brought by the companion sync (#1552); kept here so a save sends them back. */
+    val pluginMarketURLs: List<String> = emptyList(),
     /** 抖音, 红果短剧 and TikTok load anew each time one is switched to, not where they were left (#1154). */
     val refreshOnEnter: Boolean = false,
     /** B站空降助手 (#1140): Core asks [biliSponsorServer], a SponsorBlock-compatible server, for the segments to skip. */
@@ -1477,9 +1539,14 @@ data class ErrorDetail(
 /**
  * A read the platform held back for its verification (internal/core/errors.go VerifyChallenge): show [pageUrl],
  * fetch [probeUrl] from it until the answer is no longer held back, then `POST /auth/{mode}/verified` and retry.
+ * [probeHeaders] go with the fetch from a page that has no signing keys of its own (#1520).
  */
 @Serializable
-data class VerifyChallenge(val pageUrl: String = "", val probeUrl: String = "")
+data class VerifyChallenge(
+    val pageUrl: String = "",
+    val probeUrl: String = "",
+    val probeHeaders: Map<String, String> = emptyMap(),
+)
 
 @Serializable
 data class ErrorBody(val error: ErrorDetail = ErrorDetail())

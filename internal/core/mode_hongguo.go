@@ -815,12 +815,7 @@ func (h *hongguoMode) trackCards(entries map[string]hg.WatchEntry, foldSeasons b
 	return out
 }
 
-func hgCoreSeriesDone(e hg.WatchEntry) bool {
-	if e.EpisodeCount <= 0 || e.EpisodeIndex < e.EpisodeCount {
-		return false
-	}
-	return e.EpisodeCount > 1 || e.Finished || (e.Duration > 0 && e.Position >= e.Duration-5*time.Second)
-}
+func hgCoreSeriesDone(e hg.WatchEntry) bool { return e.SeriesDone() }
 
 func (h *hongguoMode) trackReservations(ctx context.Context) ([]MediaCard, error) {
 	upcoming, upcomingErr := h.acct.CloudReservations(ctx, false)
@@ -953,6 +948,9 @@ func (h *hongguoMode) entryCard(e hg.WatchEntry) MediaCard {
 	if e.EpisodeIndex > 0 {
 		c.Subtitle = "看到第" + strconv.Itoa(e.EpisodeIndex) + "集"
 	}
+	if e.Rewatching() {
+		c.Subtitle = hgCoreWatchSubtitle(hgCoreStatusDone, e, "", 1)
+	}
 	if !e.UpdatedAt.IsZero() {
 		at := e.UpdatedAt.UTC()
 		c.WatchedAt = &at
@@ -1073,6 +1071,7 @@ func (h *hongguoMode) listEpisodes(ctx context.Context, id string) ([]hg.Episode
 		return nil, hgError(err)
 	}
 	h.episodes.put(id, eps)
+	h.hist.SetListedEpisodes(id, hg.EpisodeTotal(eps))
 	return eps, nil
 }
 
@@ -2041,7 +2040,7 @@ func (h *hongguoMode) report(ctx context.Context, r ProgressReport, asyncUpload 
 	if s.CoverURL == "" {
 		s.CoverURL = rawCover(r.Card.Cover)
 	}
-	if s.EpisodeCount <= 0 {
+	if s.EpisodeCount <= 0 || len(eps) > 0 {
 		s.EpisodeCount = count
 	}
 	if ep.Index <= 0 {
@@ -2057,6 +2056,7 @@ func (h *hongguoMode) report(ctx context.Context, r ProgressReport, asyncUpload 
 	if err := h.hist.RecordProgress(s, ep, uploadPos); err != nil {
 		return err
 	}
+	h.hist.SetListedEpisodes(s.ID, hg.EpisodeTotal(eps))
 	if r.Finished {
 		if r.EpisodeIndex == count-1 {
 			h.hist.FinishSeriesAsync(s.ID, ep)

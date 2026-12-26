@@ -175,6 +175,18 @@ type Detail struct {
 	Collected          bool           `json:"collected"`
 	CanFollow          bool           `json:"canFollow"`
 	Followed           bool           `json:"followed"`
+	// Sources are the sites that have the title, when a card names a title
+	// several of MyTV's sites have (#1411); Notice says why none of them opened.
+	Sources []MediaSource `json:"sources,omitempty"`
+	Notice  string        `json:"notice,omitempty"`
+}
+
+// MediaSource is a title on one site. Its ID is a card id: Detail opens it.
+type MediaSource struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Note   string `json:"note,omitempty"`
+	Active bool   `json:"active"`
 }
 
 type Comment struct {
@@ -609,9 +621,22 @@ type DownloadItem struct {
 	BytesTotal   int64   `json:"bytesTotal"`
 	FilePath     string  `json:"filePath"`
 	FileURL      string  `json:"fileUrl"`
-	Error        string  `json:"error"`
-	CreatedAt    string  `json:"createdAt"`
-	UpdatedAt    string  `json:"updatedAt"`
+	// DanmakuEndpoint serves the danmaku saved with the file, as a
+	// session's DanmakuInfo.Endpoint does; "" when there are none.
+	DanmakuEndpoint string `json:"danmakuEndpoint"`
+	// TotalEpisodes counts the title's episodes, downloaded or not; 0 unknown.
+	TotalEpisodes int `json:"totalEpisodes"`
+	// PositionSec is where the episode was left, 0 at its start or once
+	// Watched, that is played through.
+	PositionSec int  `json:"positionSec"`
+	DurationSec int  `json:"durationSec"`
+	Watched     bool `json:"watched"`
+	// SkipIntroSec and SkipOutroSec are a PlaySession's.
+	SkipIntroSec int    `json:"skipIntroSec"`
+	SkipOutroSec int    `json:"skipOutroSec"`
+	Error        string `json:"error"`
+	CreatedAt    string `json:"createdAt"`
+	UpdatedAt    string `json:"updatedAt"`
 }
 
 type DownloadList struct {

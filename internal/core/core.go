@@ -81,9 +81,10 @@ type Core struct {
 	reportMu   sync.Mutex
 	reportTail map[Mode]<-chan struct{}
 
-	api    *http.Server
-	apiLn  net.Listener
-	remote *http.Server
+	api      *http.Server
+	apiLn    net.Listener
+	apiConns sync.WaitGroup
+	remote   *http.Server
 	// remotePort is the phone remote's port on every interface.
 	remotePort string
 	// remoteKey is the phone remote's secret, in the URL its QR code holds.
@@ -118,8 +119,9 @@ func maxKeepSessions() int {
 }
 
 // maxMultiLiveSessions is how many live sessions a KeepLive play keeps
-// pulling at once: the iOS app's 1+2 and 2x2 live grids.
-const maxMultiLiveSessions = 4
+// pulling at once: the four rooms of the phone apps' 2x2 live grid, and the
+// one a pane is leaving, which closes only once its next room has come (#1508).
+const maxMultiLiveSessions = 5
 
 // Start starts a core over dataDir and cacheDir. It points the process's
 // config, cache and temp directories there, as the packages find their
@@ -230,7 +232,18 @@ func (c *Core) listen() error {
 		return err
 	}
 	apiBase := "http://" + ln.Addr().String()
-	apiSrv := &http.Server{Handler: c.routes(), ReadHeaderTimeout: 10 * time.Second}
+	apiSrv := &http.Server{
+		Handler:           c.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			switch st {
+			case http.StateNew:
+				c.apiConns.Add(1)
+			case http.StateHijacked, http.StateClosed:
+				c.apiConns.Done()
+			}
+		},
+	}
 	c.mu.Lock()
 	c.apiLn = ln
 	c.api = apiSrv
@@ -504,7 +517,9 @@ func (c *Core) Stop() {
 	c.mu.Unlock()
 	for _, s := range []*http.Server{apiSrv, c.remote} {
 		if s != nil {
-			_ = s.Shutdown(ctx)
+			if err := s.Shutdown(ctx); err == nil && s == apiSrv {
+				c.apiConns.Wait()
+			}
 		}
 	}
 	if apiLn != nil {

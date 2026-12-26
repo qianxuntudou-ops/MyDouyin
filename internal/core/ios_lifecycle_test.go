@@ -64,6 +64,7 @@ func TestCoreSuspendAndResumeRecoversClosedAPIListener(t *testing.T) {
 }
 
 func TestDouyinVODPlayRefreshesOn403AndStaleCache(t *testing.T) {
+	t.Parallel()
 	freshMP4 := append([]byte{0x00, 0x00, 0x00, 0x18, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 2, 0, 'i', 's', 'o', 'm', 'i', 's', 'o', '2'}, bytes.Repeat([]byte{'v'}, 4096)...)
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -174,6 +175,7 @@ func TestDouyinVODPlayRefreshesOn403AndStaleCache(t *testing.T) {
 }
 
 func TestParseDouyinEmojiSegmentsSplitsKnownBracketsOnly(t *testing.T) {
+	t.Parallel()
 	emojiMap := map[string]string{
 		"[捂脸]": "https://p3-pc-sign.douyinpic.com/face/wulian.png",
 		"[赞]":  "https://p3-pc-sign.douyinpic.com/face/zan.png",

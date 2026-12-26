@@ -419,7 +419,7 @@ func (a *app) ytSelectRoot(root ytRootKind) {
 		return
 	}
 	a.ytStopPlayer()
-	if a.theater || a.fullScreen() { // the root page plays nothing to fill the window with
+	if a.enlarged() { // the root page plays nothing to fill the window with
 		a.setFullScreen(false)
 	}
 	y.stack = nil
@@ -987,7 +987,7 @@ func (a *app) ytLogout() {
 	}
 	y.logoutBusy = true
 	a.ytCloseVerify()
-	session := a.overseas.session
+	session := a.hostApp().overseas.session
 	svc := y.svc
 	go func() {
 		err := svc.Logout()

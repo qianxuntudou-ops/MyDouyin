@@ -64,6 +64,7 @@ type biliWindow struct {
 
 	theater     bool
 	theaterPrev bool
+	tookScreen  bool // as app.tookScreen
 	winFS       bool
 	pinned      bool
 	clear       bool
@@ -357,7 +358,11 @@ func (a *app) biliTheaterSide(c *ui.Context, bw *biliWindow, key string, w float
 		return a.theaterSide(c, key, w, panel)
 	}
 	winW, _ := c.Size()
-	box := ui.Row(c.Key(key)).Padding(16).AlignItems(ui.Stretch)
+	top := float32(16)
+	if bar := c.TitleBar(); bar.Right > 0 || winW-16-w < bar.Left {
+		top = max(top, bar.Bottom+8)
+	}
+	box := ui.Row(c.Key(key)).Padding(top, 16, 16, 16).AlignItems(ui.Stretch)
 	if !panelBeside(winW, w) {
 		box.Absolute().Top(0).Right(0).Bottom(0).ZIndex(40)
 	}
@@ -584,7 +589,7 @@ func (a *app) biliOpenVideoInWindow(bw *biliWindow, v bili.Video, resume time.Du
 		return nil
 	}
 	var keepDrawerFrom *biliPlayer
-	if !initialPlaylist && pl != nil && bw.player != nil && bw.player.playlist == pl {
+	if !initialPlaylist && bw.player.leadsTo(v, pl) {
 		keepDrawerFrom = bw.player
 	}
 	audioOnly := bw.player.continuesAudio(v, pl)
@@ -649,7 +654,7 @@ func (bw *biliWindow) title() string {
 
 func (bw *biliWindow) syncTitle() {
 	if bw != nil && bw.win != nil {
-		bw.win.SetTitle(tl(bw.title()))
+		bw.win.SetTitle(bw.app.osWindowTitle(tl(bw.title())))
 		if bw.app.win != nil {
 			bw.app.win.Invalidate() // Update the browse window's list on part and episode changes.
 		}
@@ -700,39 +705,41 @@ func (bw *biliWindow) fullScreen() bool {
 	return bw.winFS
 }
 
-func (bw *biliWindow) setFullScreen(on bool) {
+// enlarged and takeScreen are app.enlarged and app.takeScreen for this window.
+func (bw *biliWindow) enlarged() bool { return bw.theater || bw.tookScreen && bw.fullScreen() }
+
+func (bw *biliWindow) takeScreen(on bool) {
+	if on == bw.fullScreen() || !on && !bw.tookScreen {
+		return
+	}
+	bw.tookScreen = on
 	if bw.win != nil {
 		bw.win.SetFullScreen(on)
 	} else {
 		bw.winFS = on
 	}
+}
+
+func (bw *biliWindow) setFullScreen(on bool) {
+	bw.takeScreen(on)
 	bw.theater = on
 	bw.invalidate()
 }
 
 func (bw *biliWindow) toggleFullScreen() {
-	on := !bw.fullScreen()
+	on, took := !(bw.theater && bw.fullScreen()), bw.tookScreen
 	if on {
 		bw.theaterPrev = bw.theater
 	}
-	if bw.win != nil {
-		bw.win.SetFullScreen(on)
-	} else {
-		bw.winFS = on
-	}
-	bw.theater = on || bw.theaterPrev
+	bw.takeScreen(on)
+	bw.theater = on || took && bw.theaterPrev
 	bw.invalidate()
 }
 
 func (bw *biliWindow) toggleTheater() {
-	if bw.fullScreen() {
-		if bw.win != nil {
-			bw.win.SetFullScreen(false)
-		} else {
-			bw.winFS = false
-		}
-	}
-	bw.theater = !bw.theater || bw.fullScreen()
+	took := bw.tookScreen
+	bw.takeScreen(false)
+	bw.theater = !bw.theater || took && bw.fullScreen()
 	bw.invalidate()
 }
 
@@ -764,7 +771,7 @@ func (bw *biliWindow) sound() (float64, bool) {
 }
 
 func (bw *biliWindow) setVolume(v float64, muted bool) {
-	bw.volume = max(0, min(bw.app.maxVolume(), v))
+	bw.volume = max(0, min(bw.app.maxVolume(), cleanVolume(v)))
 	bw.muted = muted
 	if bw.player != nil {
 		bw.player.applyVolume(bw.sound())
@@ -777,7 +784,7 @@ func (bw *biliWindow) nudgeVolume(delta float64) {
 	if bw.muted {
 		base = 0
 	}
-	bw.setVolume(nudgedVolume(base, delta), false)
+	bw.setVolume(base+delta, false)
 	bw.indicator = bw.app.volumeIndicator(bw.volume)
 }
 
@@ -938,8 +945,8 @@ func (bw *biliWindow) ensureOSWindow() {
 	p := a.paletteFor(a.orbitIsDark(), modeBili)
 	bw.winBg = p.bgHex
 	r := a.biliWindowBounds(mygo.Screen.DisplayMatching(a.win.Bounds()).WorkArea)
-	w := mygo.NewWindow(mygo.WindowOptions{
-		Title:           tl(bw.title()),
+	opts := mygo.WindowOptions{
+		Title:           rawStr(a.osWindowTitle(tl(bw.title()))),
 		Position:        &mygo.Point{X: r.X, Y: r.Y},
 		Width:           r.Width,
 		Height:          r.Height,
@@ -947,7 +954,9 @@ func (bw *biliWindow) ensureOSWindow() {
 		MinHeight:       biliMinHeight,
 		BackgroundColor: p.bgHex,
 		Content:         ui.View(bw.view),
-	})
+	}
+	hidePlayerTitleBar(&opts, biliWindowBarH)
+	w := mygo.NewWindow(opts)
 	bw.win = w
 	last := [2]int{r.Width, r.Height}
 	w.OnResize(func() {
@@ -978,7 +987,7 @@ func (bw *biliWindow) ensureOSWindow() {
 	})
 	w.OnLeaveFullScreen(func() {
 		if bw.win == w {
-			bw.theater = false
+			bw.theater, bw.tookScreen = false, false
 			w.SetAlwaysOnTop(bw.pinned)
 			bw.invalidate()
 		}
@@ -1099,7 +1108,7 @@ func (bw *biliWindow) escape() {
 			return
 		}
 	}
-	if bw.theater || bw.fullScreen() {
+	if bw.enlarged() {
 		bw.setFullScreen(false)
 	}
 }
@@ -1110,7 +1119,7 @@ func (bw *biliWindow) drawBoostBadge(c *ui.Context) {
 	}
 	ui.Row(c.Key("boost")).Absolute().Top(18).Left(0).Right(0).Justify(ui.Center).PassThrough().ZIndex(20).Children(func() {
 		ui.Row(c).Height(30).PaddingX(14).Radius(15).AlignItems(ui.Center).Background(ui.RGBA(0, 0, 0, 0.55)).Children(func() {
-			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", bw.app.boostRateValue()))).FontSize(13).FontWeight(600).TextColor(white)
+			ui.Text(c, tl(fmt.Sprintf("%g 倍速播放中 ▸▸", bw.app.boostRateValue()))).FontSize(13).FontWeight(boldWeight(600)).TextColor(white)
 		})
 	})
 }
@@ -1199,6 +1208,10 @@ func (bw *biliWindow) registerShortcuts(c *ui.Context, root ui.Element, blocked 
 	bind(actBiliTheater, bw.toggleTheater)
 	bind(actClear, func() { bw.setClear(!bw.clear) })
 	bind(actBiliDrawer, func() { bp.drawerOpen = !bp.drawerOpen })
+	bind(actRotateVideo, func() { bw.rot.change(func(o *orientation) { o.turn(1) }) })
+	bind(actResetRotation, func() { bw.rot.change((*orientation).reset) })
+	bind(actMirrorH, func() { bw.rot.change(func(o *orientation) { o.mirror(true) }) })
+	bind(actMirrorV, func() { bw.rot.change(func(o *orientation) { o.mirror(false) }) })
 	bind(actBiliDanmaku, func() {
 		a.toggleDanmaku(modeBili)
 		a.biliEnsureDanmaku(bp)
@@ -1294,9 +1307,12 @@ func (bw *biliWindow) registerShortcuts(c *ui.Context, root ui.Element, blocked 
 	}
 }
 
+const biliWindowBarH = 44
+
 func (bw *biliWindow) topBar(c *ui.Context) {
 	a := bw.app
-	ui.Row(c.Key("bili-win-topbar")).Height(44).Padding(0, 12, 0, 14).Gap(8).AlignItems(ui.Center).DragWindow().Children(func() {
+	row := ui.Row(c.Key("bili-win-topbar")).Height(biliWindowBarH).Gap(8).AlignItems(ui.Center)
+	playerTitleRow(c, row, 12, 14).Children(func() {
 		if !a.commentsBelow {
 			a.biliWatchLayoutToggle(c)
 		}
@@ -1322,12 +1338,14 @@ func (bw *biliWindow) view(c *ui.Context) {
 	t.Accent, t.AccentText = pal.accent, white
 	t.Inverse, t.InverseText = onOff(pal.dark, white, ui.Hex("#11141e")), onOff(pal.dark, ui.Hex("#11141e"), white)
 	t.Selection = pal.accent.Alpha(0.35)
-	t.Font = a.effectiveUIFont()
+	t.Font = a.themeFont()
 	if bw.win != nil && bw.winBg != pal.bgHex {
 		bw.winBg = pal.bgHex
 		_ = bw.win.SetBackgroundColor(pal.bgHex)
 	}
-	c.SetZoom(a.fitZoom())
+	zoom := a.fitZoom()
+	c.SetZoom(zoom)
+	syncPlayerTitleBar(bw.win, biliWindowBarH, zoom, pal.dark || bw.theater) // 网页全屏 puts the picture under them
 	c.SetTheme(&t)
 
 	a.syncAwake()

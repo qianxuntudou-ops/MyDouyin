@@ -1,28 +1,46 @@
 import { api, back, button, el, image, toast } from './ui.js'
 import { openComic } from './comic.js'
-import { danmakuButton, mountMedia } from './media.js'
+import { danmakuButton, fullscreenButton, keepFullscreen, leaveFullscreen, mountMedia, spaceKey, unload, warm } from './media.js'
 import { openBook } from './reader.js'
-import { keepPrefs, loadPrefs, nextEpisode, onEnded, savePrefs, speeds } from './playback.js'
+import { keepPrefs, loadPrefs, nextEpisode, onEnded, onNearEnd, savePrefs, speeds } from './playback.js'
+
+// The address of an episode asked for ahead is used for so long: sites sign
+// theirs for a few minutes or more.
+const aheadMs = 5 * 60 * 1000
+// A turn into the next episode says that it loads only once it takes this
+// long: until then the last frame stays clean (#1483).
+const quietMs = 1500
+
+const release = session => api('/play/' + encodeURIComponent(session.sessionId), { method: 'DELETE', keepalive: true }).catch(() => {})
 
 export async function openItem(root, item, signal, modeInfo = null) {
-  const { source, id, extra } = item
+  const { source } = item
   const modeIsComic = Boolean(modeInfo?.capabilities?.includes('comic'))
   const title = el('h1', {}, item.title || '正在打开…')
   const heading = el('div', { class: 'row play-heading' }, button('返回', back), title)
   root.replaceChildren(heading, el('p', { class: 'muted' }, '正在加载详情…'))
-  const query = new URLSearchParams({ id, siteKey: extra?.siteKey || '', extra: JSON.stringify(extra || {}) })
-  let detail
-  try {
-    detail = await api(`/modes/${encodeURIComponent(source)}/detail?${query}`, { signal })
-  } catch (err) {
-    if (signal.aborted) return
-    if (source === 'fanqie' || modeIsComic) throw err
-    // Some live rooms and short videos can play even when metadata is unavailable.
-    detail = { card: item, routes: [] }
-    toast(err.message)
+  let detail, card
+  async function fetchDetail(item, signal, ahead) {
+    const { id, extra } = item
+    const query = new URLSearchParams({ id, siteKey: extra?.siteKey || '', extra: JSON.stringify(extra || {}) })
+    let found
+    try {
+      found = await api(`/modes/${encodeURIComponent(source)}/detail?${query}`, { signal })
+    } catch (err) {
+      if (signal.aborted) return
+      if (ahead || source === 'fanqie' || modeIsComic) throw err
+      // Some live rooms and short videos can play even when metadata is unavailable.
+      found = { card: item, routes: [] }
+      toast(err.message)
+    }
+    return { detail: found, card: { ...item, ...found.card, extra: { ...extra, ...found.card.extra } } }
   }
+  async function load(item, signal) {
+    const found = await fetchDetail(item, signal)
+    if (!signal.aborted) ({ detail, card } = found)
+  }
+  await load(item, signal)
   if (signal.aborted) return
-  const card = { ...item, ...detail.card, extra: { ...extra, ...detail.card.extra } }
   const isComic = modeIsComic || card.extra?.contentKind === 'comic'
   title.textContent = card.title || item.title || '详情'
   root.replaceChildren(heading)
@@ -35,9 +53,10 @@ export async function openItem(root, item, signal, modeInfo = null) {
     })))
     return
   }
-  const summary = el('details', { class: 'play-info' }, el('summary', {}, '简介'),
+  const about = () => [el('summary', {}, '简介'),
     el('p', { class: 'muted' }, [card.author, detail.year, detail.area, ...(detail.tags || [])].filter(Boolean).join(' · ')),
-    el('p', {}, detail.description || card.subtitle || '暂无简介'))
+    el('p', {}, detail.description || card.subtitle || '暂无简介')]
+  const summary = el('details', { class: 'play-info' }, about())
   if (isComic) {
     root.append(summary)
     return openComic(root, source, detail, signal)
@@ -47,51 +66,157 @@ export async function openItem(root, item, signal, modeInfo = null) {
     return openBook(root, detail, signal)
   }
 
-  const stage = el('div', { class: 'play-stage' })
+  // One <video> plays every episode, and those of the next season, and stays
+  // in the page: a browser leaves full screen when the element goes (#1483).
+  const video = el('video', { controls: true, playsinline: true })
+  video.hidden = true
+  const overlay = el('div', { class: 'play-overlay' })
+  const stage = el('div', { class: 'play-stage' }, video, overlay)
+  const full = fullscreenButton(stage, video)
+  if (full) stage.append(full)
   const options = el('div', { class: 'row play-options' })
   const choices = el('aside', { class: 'play-choices panel' })
   const actions = el('div', { class: 'row play-actions' })
   const comments = el('section', { class: 'comments' })
   root.append(el('div', { class: 'play-layout' }, el('div', { class: 'play-main' }, stage, options, actions), choices), summary, comments)
-  const route = detail.routes?.find(r => r.id === detail.resumeRouteId) || detail.routes?.[0]
-  const index = detail.resumeRouteId ? detail.resumeEpisodeIndex : Math.max(0, (item.episode || 1) - 1)
-  const episode = route?.episodes?.find(ep => ep.index === index)
-  let request = { source, id: card.id, extra: card.extra, routeId: route?.id, episodeIndex: index, episodeId: episode?.id }
-  let current
-  signal.addEventListener('abort', () => current?.abort(), { once: true })
+  let request, current, ahead, waitTimer
+  signal.addEventListener('abort', () => {
+    current?.abort()
+    clearTimeout(waitTimer)
+    ahead?.drop()
+    unload(video)
+  }, { once: true })
 
-  async function play(patch, resumeAt) {
+  // waiting says text over the picture: at once, or, in a turn made by itself
+  // at the time since, once that takes long.
+  function waiting(text, since) {
+    clearTimeout(waitTimer)
+    const say = () => overlay.replaceChildren(el('p', {}, text))
+    if (!since) return say()
+    overlay.replaceChildren()
+    waitTimer = setTimeout(say, since + quietMs - Date.now())
+  }
+
+  // firstRequest is what plays item from where it was left.
+  function firstRequest(item, detail, card) {
+    const route = detail.routes?.find(r => r.id === detail.resumeRouteId) || detail.routes?.[0]
+    const index = detail.resumeRouteId ? detail.resumeEpisodeIndex : Math.max(0, (item.episode || 1) - 1)
+    const episode = route?.episodes?.find(ep => ep.index === index)
+    return { route, index, request: { source, id: card.id, extra: card.extra, routeId: route?.id, episodeIndex: index, episodeId: episode?.id } }
+  }
+
+  // start plays item, whose detail is loaded, from where it was left.
+  function start(item, since) {
+    const first = firstRequest(item, detail, card)
+    request = first.request
+    showChoices(detail.routes || [], first.route?.episodes || [], first.index, patch => play(patch))
+    if (source === 'hongguo') return play({}, undefined, since)
+    return play({}, detail.resumePositionSec || item.progressSec || undefined, since)
+  }
+
+  // follow plays on into another item, such as the next season, on this page.
+  async function follow(item, since) {
+    history.pushState({ item, fromApp: true }, '', '#item?' + new URLSearchParams({ mode: source, id: item.id }))
     current?.abort()
     current = new AbortController()
     const { signal } = current
+    waiting('正在加载详情…', since)
+    const early = ahead?.item === item && (ahead.detail || await ahead.found.catch(() => null))
+    if (signal.aborted) return
+    if (early) ({ detail, card } = early)
+    else await load(item, signal)
+    if (signal.aborted) return
+    title.textContent = card.title
+    summary.replaceChildren(...about())
+    return start(item, since)
+  }
+
+  // prepare asks for what plays next, a patch of the request or another item,
+  // before the episode ends, and reads the start of its stream.
+  function prepare({ patch, item }) {
+    ahead?.drop()
+    const control = new AbortController()
+    const { signal } = control
+    const mine = ahead = { item, found: item && fetchDetail(item, signal, true), warming: new AbortController() }
+    mine.session = (async () => {
+      const found = mine.detail = await mine.found
+      signal.throwIfAborted()
+      const next = found ? firstRequest(item, found.detail, found.card).request : { ...request, ...patch }
+      mine.body = JSON.stringify(next)
+      const session = await api('/play', { method: 'POST', body: next, signal })
+      mine.at = Date.now()
+      mine.ready = session
+      if (!mine.warming.signal.aborted) warm(video, session, mine.warming.signal).catch(() => {}) // it then loads in its turn
+      return session
+    })()
+    mine.session.catch(() => {}) // asked for again when it is needed
+    mine.drop = () => {
+      control.abort()
+      mine.warming.abort()
+      mine.session.then(release, () => {})
+    }
+  }
+
+  // takeAhead is what prepare asked for with this request, if it is still good:
+  // ready once the session has come. What it asked for otherwise is let go.
+  function takeAhead(request) {
+    const mine = ahead
+    ahead = null
+    if (!mine) return
+    if (mine.body !== JSON.stringify(request) || Date.now() - mine.at > aheadMs) return void mine.drop()
+    return mine
+  }
+
+  async function play(patch, resumeAt, since) {
+    current?.abort()
+    current = new AbortController()
+    const { signal } = current
+    if (since) keepFullscreen(video, signal)
     request = { ...request, ...patch }
     options.replaceChildren()
     actions.replaceChildren()
     comments.replaceChildren()
-    stage.replaceChildren(el('p', {}, '正在获取播放地址…'))
-    let session
+    const mine = takeAhead(request)
+    // A session that is ready goes into the <video> before its ended event is
+    // over: the system's player in full screen never finds it without a stream.
+    if (mine?.ready) show(mine.ready, true, resumeAt, since, signal)
+    mine?.warming.abort() // the player reads the stream itself from here
+    if (mine?.ready) return
+    video.pause()
+    waiting('正在获取播放地址…', since)
+    const early = await mine?.session.catch(() => {})
+    let session = early
     try {
-      session = await api('/play', { method: 'POST', body: request, signal })
+      if (!early && !signal.aborted) session = await api('/play', { method: 'POST', body: request, signal })
     } catch (err) {
       if (signal.aborted) return
-      stage.replaceChildren(el('p', { role: 'alert' }, err.message), button('重试', () => play({}, resumeAt)))
+      clearTimeout(waitTimer)
+      leaveFullscreen(video)
+      overlay.replaceChildren(el('p', { role: 'alert' }, err.message), button('重试', () => play({}, resumeAt)))
       return
     }
-    const release = () => api('/play/' + encodeURIComponent(session.sessionId), { method: 'DELETE', keepalive: true }).catch(() => {})
-    if (signal.aborted) return release()
+    if (signal.aborted) return session && release(session)
+    show(session, Boolean(early), resumeAt, since, signal)
+  }
+
+  // show plays session, which was asked for ahead or just now.
+  function show(session, early, resumeAt, since, signal) {
+    clearTimeout(waitTimer)
     const active = session.routes?.find(r => r.active)
     const episodes = session.episodes || []
     const episodeIndex = episodes.length ? session.currentEpisodeIndex : request.episodeIndex
     const ep = episodes.find(e => e.index === episodeIndex)
     request = { ...request, routeId: active?.id || request.routeId, episodeIndex, episodeId: ep?.id || request.episodeId }
     title.textContent = session.title || card.title
-    // Read the final position before tearing down the player resets currentTime.
-    const video = el('video', { controls: true, playsinline: true, 'aria-label': session.title || '播放器' })
+    video.hidden = false
+    video.setAttribute('aria-label', session.title || '播放器')
     stage.classList.toggle('vertical', session.isVertical || card.isVertical)
     if (!session.isLive) trackProgress(video, session, card, episodeIndex, ep, signal)
-    signal.addEventListener('abort', release, { once: true })
+    signal.addEventListener('abort', () => release(session), { once: true })
     keepPrefs(video, signal)
-    const media = mountMedia(stage, video, session, resumeAt ?? session.resumePositionSec, signal)
+    spaceKey(stage, video, signal)
+    const media = mountMedia(overlay, video, session, resumeAt ?? session.resumePositionSec, signal,
+      early && (() => play({}, resumeAt, since))) // its address may have gone bad meanwhile
     const sameTime = patch => play(patch, video.currentTime)
     for (const [key, name, values] of [
       ['quality', '画质', session.qualities], ['audioQuality', '音质', session.audioQualities], ['audioTrack', '音轨', session.audioTracks],
@@ -109,15 +234,25 @@ export async function openItem(root, item, signal, modeInfo = null) {
       const auto = el('input', { type: 'checkbox', checked: autoNext, onchange: () => savePrefs({ autoNext: auto.checked }) })
       options.append(speed, el('label', { title: '播完自动播放下一集' }, auto, '自动连播'))
       const list = episodes.length ? episodes : detail.routes?.find(r => r.id === request.routeId)?.episodes || []
-      onEnded(video, session.durationSec, () => {
+      // next is what plays after the episode: another of this item, or another item.
+      const next = () => {
         if (!loadPrefs().autoNext) return
-        const next = nextEpisode(list, episodeIndex)
-        if (next) return play({ episodeIndex: next.index, episodeId: next.id })
+        const ep = nextEpisode(list, episodeIndex)
+        if (ep) return { patch: { episodeIndex: ep.index, episodeId: ep.id } }
         const after = session.nextCard
         if (!after?.id) return
-        if (after.id === request.id) return play({ episodeIndex: Math.max(0, (after.episode || 1) - 1), episodeId: '' })
-        history.pushState({ item: after, fromApp: true }, '', '#item?' + new URLSearchParams({ mode: after.source, id: after.id }))
-        dispatchEvent(new PopStateEvent('popstate', { state: history.state }))
+        if (after.id === request.id) return { patch: { episodeIndex: Math.max(0, (after.episode || 1) - 1), episodeId: '' } }
+        return { item: after }
+      }
+      onNearEnd(video, session.durationSec, () => {
+        const then = next()
+        if (!then) return false
+        prepare(then)
+      }, signal)
+      onEnded(video, session.durationSec, () => {
+        const then = next()
+        if (then?.item) return follow(then.item, Date.now())
+        if (then) return play(then.patch, undefined, Date.now())
       }, signal)
     }
     const toggle = danmakuButton(media, session.danmaku, signal)
@@ -158,9 +293,7 @@ export async function openItem(root, item, signal, modeInfo = null) {
     const active = list.querySelector('.active')
     if (active) list.scrollTop = active.offsetTop - list.clientHeight / 2
   }
-  showChoices(detail.routes || [], route?.episodes || [], index, patch => play(patch))
-  if (source === 'hongguo') return play({})
-  return play({}, detail.resumePositionSec || item.progressSec || undefined)
+  return start(item)
 }
 
 function selector(label, values, active, onChange) {

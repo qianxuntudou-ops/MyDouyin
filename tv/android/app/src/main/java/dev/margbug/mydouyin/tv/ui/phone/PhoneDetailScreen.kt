@@ -500,7 +500,7 @@ internal fun PhoneDetailScreen(
         return DownloadRequest(
             source = activeCard.source,
             id = activeCard.id,
-            title = activeCard.title,
+            title = activeCard.title.ifBlank { ui.card.title },
             subtitle = ep?.title.orEmpty(),
             author = activeCard.author,
             cover = activeCard.cover,
@@ -677,6 +677,22 @@ internal fun PhoneDetailScreen(
                 val tags = baseDet?.tags.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
                 if (synopsis.isNotBlank() || tags.isNotEmpty()) item("info") {
                     DetailInfo(synopsis, tags, synopsisExpanded) { synopsisExpanded = !synopsisExpanded }
+                }
+
+                val sources = baseDet?.sources.orEmpty()
+                if (sources.size > 1) item("sources") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DetailSectionHeader("片源 (${sources.size})")
+                        baseDet?.notice?.takeIf { it.isNotEmpty() }?.let { DetailStatusText(it) }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(horizontal = 20.dp)) {
+                            itemsIndexed(sources, key = { _, s -> s.id }) { _, s ->
+                                PhoneChip(
+                                    label = if (s.id == ui.openingSource) "${s.name} · 打开中…" else s.label,
+                                    selected = s.active, onClick = { vm.selectSource(s) },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 val routes = regularRoutes

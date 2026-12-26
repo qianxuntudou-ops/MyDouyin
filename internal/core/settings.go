@@ -38,6 +38,22 @@ const (
 
 func validTapToPause(v string) bool { return v == TapToPauseDouble || v == TapToPauseSingle }
 
+// normalizeMarketSources trims, de-duplicates and keeps only http(s) plugin
+// market index URLs. An empty result is nil so the JSON field disappears.
+func normalizeMarketSources(in []string) []string {
+	var out []string
+	for _, raw := range in {
+		u := strings.TrimSpace(raw)
+		if !strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://") {
+			continue
+		}
+		if !slices.Contains(out, u) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
 // Keep in sync with PlaybackController.SPEEDS on Android.
 var playbackSpeeds = []float64{0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3}
 
@@ -130,6 +146,9 @@ type Settings struct {
 	// ReleaseSource is 更新线路, the host updates and plugins are asked of first:
 	// one of netproxy.ReleaseSources, or "" for 自动 (#1200).
 	ReleaseSource string `json:"releaseSource"`
+	// PluginMarketURLs are plugin-market indexes merged over the official one,
+	// under the desktop's name for them; the companion sync brings the desktop's.
+	PluginMarketURLs []string `json:"pluginMarketURLs,omitempty"`
 	// RefreshOnEnter has 抖音, 红果短剧 and TikTok load anew each time one is
 	// switched to, instead of going on where it was left (#1154).
 	RefreshOnEnter bool `json:"refreshOnEnter"`
@@ -147,10 +166,11 @@ type DouyinFilter struct {
 	Commerce       bool               `json:"skipCommerce"` // 增强过滤: SkipAds leaves out 挂车带货 and 商单 too
 	AdsInPicks     bool               `json:"adsInPicks"`   // SkipAds applies to 精选 as well
 	BlockedAuthors []dy.BlockedAuthor `json:"blockedAuthors"`
+	Keywords       []string           `json:"keywords"` // 屏蔽关键词 (#1479), in 精选 as well
 }
 
 func (f DouyinFilter) rejects(v dy.Video) bool {
-	return slices.ContainsFunc(f.BlockedAuthors, func(b dy.BlockedAuthor) bool { return b.Matches(v) })
+	return v.HasKeyword(f.Keywords) || slices.ContainsFunc(f.BlockedAuthors, func(b dy.BlockedAuthor) bool { return b.Matches(v) })
 }
 
 var defaultSettings = Settings{
@@ -203,6 +223,7 @@ func openSettings(path string) *settingsStore {
 	if !slices.Contains(youtubeQualities, st.s.YouTubeQuality) {
 		st.s.YouTubeQuality = 0
 	}
+	st.s.PluginMarketURLs = normalizeMarketSources(st.s.PluginMarketURLs)
 	return st
 }
 
@@ -296,7 +317,9 @@ func cloneSettings(s Settings) Settings {
 	s.KnownModes = append([]Mode(nil), s.KnownModes...)
 	s.HiddenDouyinChannels = append([]string(nil), s.HiddenDouyinChannels...)
 	s.HiddenDouyinPickTabs = slices.Clone(s.HiddenDouyinPickTabs)
+	s.PluginMarketURLs = slices.Clone(s.PluginMarketURLs)
 	s.DouyinFilter.BlockedAuthors = append([]dy.BlockedAuthor{}, s.DouyinFilter.BlockedAuthors...)
+	s.DouyinFilter.Keywords = append([]string{}, s.DouyinFilter.Keywords...)
 	return s
 }
 
@@ -320,6 +343,7 @@ func (st *settingsStore) Patch(patch []byte) (old, cur Settings, err error) {
 	if err := json.Unmarshal(patch, &next); err != nil {
 		return old, old, errBadRequest("设置格式不对：" + err.Error())
 	}
+	next.PluginMarketURLs = normalizeMarketSources(next.PluginMarketURLs)
 	// douyinFilter is taken whole: the desktop leaves out of it what is off or
 	// empty, which over the old one would stay on, and an author's missing uid
 	// would be the one of the entry decoded over.
@@ -328,6 +352,7 @@ func (st *settingsStore) Patch(patch []byte) (old, cur Settings, err error) {
 	}
 	if json.Unmarshal(patch, &whole) == nil && whole.DouyinFilter != nil {
 		next.DouyinFilter = *whole.DouyinFilter
+		next.DouyinFilter.Keywords = dy.CleanKeywords(next.DouyinFilter.Keywords)
 	}
 	if next.DefaultMode != "" {
 		if _, ok := parseModeIn(string(next.DefaultMode), all); !ok {

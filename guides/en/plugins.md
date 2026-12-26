@@ -6,6 +6,18 @@ Starting in `v0.3.1`, MyDouyin ships a pure-Go TypeScript plugin runtime powered
 
 ---
 
+## Encrypted posters
+
+Set `poster_transform` or `posterTransform` on a catalog card or `detail().card`.
+
+```ts
+const card = { id, title, poster_url, poster_transform: { type: "aes-cbc", key: "hex:" + keyHex, iv: "base64:" + ivBase64, padding: "pkcs7" } }
+```
+
+Use a 16, 24 or 32 byte key and a 16 byte IV. Prefix each value independently with `hex:`, `base64:` or `utf8:`. Bare strings use UTF-8. Padding defaults to `pkcs7` and also accepts `zero` or `nopadding`. The host keeps declarations in memory and binds each reference to its plugin and image URL. Reload cards after a restart.
+
+---
+
 ## Plugin Market and management
 
 - **In-app management**: Browse, install, hide, or uninstall third-party plugins from the top-bar brand switcher or **Settings > Plugin Market**.
@@ -39,6 +51,7 @@ Return `has_more` and `next_cursor` for pagination. To extend a section, reuse i
 **Zhihu** (`知乎`, plugin ID `zhihu`, CLI aliases `zhihu` / `myzhihu` / `zh` / `zhuanlan`) brings Zhihu Q&A, Hot List, Zhuanlan articles, Pin photo galleries, and ZVideos into a single `moejs` plugin with automatic per-card routing across reader, gallery, and video player:
 
 - **Guest Hot List and full feeds**: Browse the live 50-item Hot List and summaries without signing in; sign in via Zhihu QR code or browser Cookie import (`z_c0` + `d_c0`) to unlock Recommend, Following, Columns, Pins, ZVideos, search suggestions, and favorites.
+- **My page (主页)**: Once signed in, see your profile, what you upvoted, your favorites folders, and your own answers. Zhihu has no list of upvotes, so they are picked out of your activity timeline.
 - **Mixed-content native surfaces**: Questions open in the chapter reader with top answers as chapters and HD inline images; Zhuanlan articles open in the reader; photo Pins open in the gallery viewer; ZVideos and embedded `lens` videos resolve FHD/HD/SD/LD MP4 streams directly.
 - **Signing, comments, and interactions**: Pure-TS `x-zse-96` (`101_3_3.0`) request signing, `zsEncrypt` encrypted `comment_v5` posting, 64-bit integer safe JSON parsing for 19-digit snowflake IDs, likes/collects/follows, and author profiles.
 

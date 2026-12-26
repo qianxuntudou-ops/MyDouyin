@@ -272,8 +272,13 @@ func (a *app) ensureHG() *hgApp {
 	if a.hg != nil {
 		return a.hg
 	}
+	if a.host != nil {
+		a.hg = a.browserNewHGInstance()
+		return a.hg
+	}
 	cfg := a.hgConfig()
 	h := newHGApp(cfg)
+	a.startInstance(h)
 	newSvc := a.newHGService
 	if newSvc == nil {
 		newSvc = func(c hg.Config) (hg.Service, error) {
@@ -451,11 +456,13 @@ func (a *app) ensureBili() *biliApp {
 	if a.bili != nil {
 		return a.bili
 	}
+	if a.host != nil {
+		a.bili = a.browserNewBiliInstance()
+		return a.bili
+	}
 	cfg := a.biliConfig()
 	b := newBiliApp(cfg)
-	if a.biliSidebar.hidden["home"] {
-		b.root = a.firstBiliRoot()
-	}
+	b.root = a.biliStartRoot()
 	newSvc := a.newBiliService
 	if newSvc == nil {
 		newSvc = func(c bili.Config) bili.Service {
@@ -528,8 +535,14 @@ func (a *app) ensureYT() *ytApp {
 	if a.yt != nil {
 		return a.yt
 	}
+	if a.host != nil {
+		a.yt = a.browserNewYTInstance()
+		a.ytWeb.seedSigning(a.yt.svc)
+		return a.yt
+	}
 	cfg := a.ytConfig()
 	y := newYTApp(cfg)
+	a.startInstance(y)
 	cfg.OnSessionExpired = func() {
 		a.post(func() {
 			if a.yt == y && !y.logoutBusy && !y.svc.HasSession() {
@@ -612,8 +625,13 @@ func (a *app) ensureRR() *rrApp {
 	if a.rr != nil {
 		return a.rr
 	}
+	if a.host != nil {
+		a.rr = a.browserNewRRInstance()
+		return a.rr
+	}
 	cfg := a.rrConfig()
 	r := newRRApp(cfg)
+	a.startInstance(r)
 	newSvc := a.newRRService
 	if newSvc == nil {
 		newSvc = func(c rr.Config) rr.Service {
@@ -672,12 +690,17 @@ func (a *app) ensureTV() *tvApp {
 	if a.tv != nil {
 		return a.tv
 	}
+	if a.host != nil {
+		a.tv = a.browserNewTVInstance()
+		return a.tv
+	}
 	cfg := a.tvConfig()
 	newSvc := a.newTVService
 	if newSvc == nil {
 		newSvc = func(c tvbox.Config) tvbox.Service { return tvbox.New(c) }
 	}
 	t := newTVApp(cfg, newSvc(cfg), tvbox.NewStore(cfg.ProfileDir))
+	a.startInstance(t)
 	t.initImages(a)
 	a.tv = t
 	return t
@@ -746,8 +769,13 @@ func (a *app) ensureFQ() *fqApp {
 	if a.fq != nil {
 		return a.fq
 	}
+	if a.host != nil {
+		a.fq = a.browserNewFQInstance()
+		return a.fq
+	}
 	cfg := a.fqConfig()
 	f := newFQApp(cfg)
+	a.startInstance(f)
 	// Publish a.fq before newSvc(cfg) because reading OS secrets via
 	// mygo.Secrets pumps the native event loop on the main thread and may
 	// trigger a reentrant fqView() frame before newSvc returns.
@@ -818,12 +846,17 @@ func (a *app) ensureXM() *xmApp {
 	if a.xm != nil {
 		return a.xm
 	}
+	if a.host != nil {
+		a.xm = a.browserNewXMInstance()
+		return a.xm
+	}
 	cfg := a.xmConfig()
 	newSvc := a.newXMService
 	if newSvc == nil {
 		newSvc = func(c xm.Config) xm.Service { return xm.New(c) }
 	}
 	x := newXMApp(cfg, newSvc(cfg))
+	a.startInstance(x)
 	x.initImages(a)
 	a.xm = x
 	return x
@@ -892,6 +925,7 @@ func (a *app) switchMainMode(next appMode) {
 }
 
 func (a *app) changeMainMode(next appMode, returning bool) {
+	a.stopHoverPreview()
 	a.brandMenuOpen = false
 	if a.browserHandleModeSwitch(next, returning) {
 		return
@@ -960,7 +994,7 @@ func (a *app) changeMainMode(next appMode, returning bool) {
 		a.ytWeb.touch() // shorten idle timeout after leaving YouTube
 	}
 	if a.win != nil {
-		a.win.SetTitle(tl(a.windowTitle()))
+		a.win.SetTitle(a.osWindowTitle(tl(a.windowTitle())))
 	}
 	a.syncSplitWindowTitle()
 	fresh := a.refreshOnEnter && refreshesOnEnter(next)
@@ -1663,7 +1697,7 @@ func (a *app) brandSwitcher(c *ui.Context) {
 		}
 		b.Children(func() {
 			ui.Image(c, a.brandLogo()).Size(22, 22)
-			ui.Text(c, tl(a.windowTitle())).FontSize(16).FontWeight(700).TextColor(pal.text).SingleLine()
+			ui.Text(c, tl(a.windowTitle())).FontSize(16).FontWeight(boldWeight(700)).TextColor(pal.text).SingleLine()
 			ui.Icon(c, iconChevronDown).Size(13, 13).TextColor(onOff(a.brandMenuOpen || b.Hovered(), pal.text, pal.muted))
 		})
 		if a.keyHint.shown {
@@ -1688,7 +1722,7 @@ func (a *app) brandSwitcher(c *ui.Context) {
 			pb.Background(onOff(pb.Hovered(), pal.press, pal.hover))
 			pb.Children(func() {
 				ui.Icon(c, iconExternalWindow).Size(13, 13).TextColor(pal.accent)
-				ui.Text(c, tl("弹出副窗")).FontSize(12).FontWeight(600).
+				ui.Text(c, tl("弹出副窗")).FontSize(12).FontWeight(boldWeight(600)).
 					TextColor(onOff(pb.Hovered(), pal.strong, pal.text)).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
 			})
 			if pb.Clicked() {
@@ -1708,7 +1742,7 @@ func (a *app) brandSwitcher(c *ui.Context) {
 				sb.Background(onOff(sb.Hovered(), pal.press, pal.hover))
 				sb.Children(func() {
 					ui.Image(c, a.modeLogo(sib)).Size(16, 16)
-					ui.Text(c, tl(a.modeAboutOf(sib).short)).FontSize(12.5).FontWeight(600).
+					ui.Text(c, tl(a.modeAboutOf(sib).short)).FontSize(12.5).FontWeight(boldWeight(600)).
 						TextColor(onOff(sb.Hovered(), pal.strong, pal.text)).SingleLine()
 				})
 				if sb.Hovered() {
@@ -1736,7 +1770,7 @@ func (a *app) brandSplitWindowBadge(c *ui.Context) {
 		} else {
 			ui.Icon(c, iconExternalWindow).Size(13, 13).TextColor(pal.accent)
 		}
-		ui.Text(c, tl("副窗")).FontSize(12).FontWeight(700).TextColor(pal.accent).SingleLine()
+		ui.Text(c, tl("副窗")).FontSize(12).FontWeight(boldWeight(700)).TextColor(pal.accent).SingleLine()
 	})
 	if badge.Clicked() {
 		a.focusSplitWindow()
@@ -1754,7 +1788,7 @@ func (a *app) brandSplitWindowBadge(c *ui.Context) {
 			}
 			b.Children(func() {
 				ui.Icon(c, icon).Size(14, 14).TextColor(pal.text)
-				ui.Text(c, tl(text)).FontSize(12.5).FontWeight(600).TextColor(pal.text).SingleLine()
+				ui.Text(c, tl(text)).FontSize(12.5).FontWeight(boldWeight(600)).TextColor(pal.text).SingleLine()
 			})
 			return b.Clicked()
 		}
@@ -1926,7 +1960,7 @@ func (a *app) brandActions(c *ui.Context, compact bool) {
 		button.Children(func() {
 			ui.Box(c).Size(28, 28).Center().Children(func() { ui.Icon(c, icon).Size(18, 18).TextColor(pal.text) })
 			ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-				ui.Text(c, tl(title)).FontSize(13).FontWeight(600).TextColor(pal.text).SingleLine()
+				ui.Text(c, tl(title)).FontSize(13).FontWeight(boldWeight(600)).TextColor(pal.text).SingleLine()
 				ui.Text(c, tl(sub)).FontSize(11.5).TextColor(pal.muted).SingleLine()
 			})
 			if keys != "" {
@@ -1996,7 +2030,7 @@ func (a *app) quitConfirmDialog(c *ui.Context) {
 	ui.DialogBase(c.Key("quit-confirm"), &a.quitConfirmOpen, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.5))
 		panel.Width(min(360, width-32)).Radius(16).Padding(20).Gap(12).Background(pal.popover).Label(tl("确定退出 MyDouyin？"))
-		ui.Text(c, tl("确定退出 MyDouyin？")).FontSize(17).FontWeight(700).TextColor(pal.strong)
+		ui.Text(c, tl("确定退出 MyDouyin？")).FontSize(17).FontWeight(boldWeight(700)).TextColor(pal.strong)
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			if ui.Button(c.Key("cancel"), tl("取消")).Clicked() {
 				a.quitConfirmOpen = false
@@ -2032,7 +2066,7 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 			b.Children(func() {
 				ui.Image(c, a.modeLogo(m)).Size(28, 28)
 				ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-					ui.Text(c, tl(a.modeTitle(m))).FontSize(13.5).FontWeight(onOff(active, 700, 600)).
+					ui.Text(c, tl(a.modeTitle(m))).FontSize(13.5).FontWeight(boldWeight(onOff(active, 700, 600))).
 						TextColor(onOff(active, pal.strong, pal.text)).SingleLine()
 					ui.Text(c, tl(subtitle)).FontSize(11.5).TextColor(pal.muted).SingleLine()
 				})
@@ -2107,7 +2141,7 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 					a.modeLogoWithBadge(c, primary, siblings[0], 28, 14)
 					ui.Column(c).Gap(2).Grow(1).Shrink(1).MinWidth(0).Children(func() {
 						ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, tl(a.modeTitle(primary))).FontSize(13.5).FontWeight(onOff(groupActive, 700, 600)).
+							ui.Text(c, tl(a.modeTitle(primary))).FontSize(13.5).FontWeight(boldWeight(onOff(groupActive, 700, 600))).
 								TextColor(onOff(groupActive, pal.strong, pal.text)).SingleLine()
 							ui.Box(c).Padding(1, 5).Radius(4).Background(pal.pillBg).Shrink(0).Children(func() {
 								ui.Text(c, tl(g.name)).FontSize(10).TextColor(pal.muted).SingleLine()
@@ -2160,7 +2194,7 @@ func (a *app) brandMenuGroupRow(c *ui.Context, g modeGroup, groupIdx int) {
 					}
 					tb.Children(func() {
 						ui.Image(c, a.modeLogo(m)).Size(16, 16)
-						ui.Text(c, tl(name)).FontSize(12.5).FontWeight(onOff(selected, 700, 500)).
+						ui.Text(c, tl(name)).FontSize(12.5).FontWeight(boldWeight(onOff(selected, 700, 500))).
 							TextColor(onOff(selected || tb.Hovered(), pal.strong, pal.text)).SingleLine()
 					})
 					if tb.Clicked() {
@@ -2197,7 +2231,7 @@ func (a *app) brandMenuPluginGrid(c *ui.Context, g modeGroup, keyText string) {
 	ui.Column(c.Key("mode-group:"+g.id.String())).Padding(6, 6, 6, 6).Gap(4).Radius(10).
 		Background(onOff(groupActive, pal.press, ui.RGBA(0, 0, 0, 0))).Children(func() {
 		ui.Row(c).Height(20).Padding(0, 4, 0, 4).Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl(g.name)).FontSize(11.5).FontWeight(600).TextColor(pal.muted).SingleLine()
+			ui.Text(c, tl(g.name)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(pal.muted).SingleLine()
 			ui.Box(c).Grow(1)
 			if keyText != "" {
 				ui.Text(c, tl(keyText)).FontSize(11).TextColor(pal.faint).SingleLine()
@@ -2235,7 +2269,7 @@ func (a *app) brandMenuPluginTile(c *ui.Context, m appMode) {
 	}
 	b.Children(func() {
 		ui.Image(c, a.modeLogo(m)).Size(28, 28)
-		ui.Text(c, tl(name)).FontSize(11.5).FontWeight(onOff(active, 700, 500)).
+		ui.Text(c, tl(name)).FontSize(11.5).FontWeight(boldWeight(onOff(active, 700, 500))).
 			TextColor(onOff(active, pal.strong, pal.text)).SingleLine().MaxWidth(60)
 	})
 	if b.Clicked() {
@@ -2419,7 +2453,7 @@ func (a *app) edgeDock(c *ui.Context, px, py float32, over, offered bool) {
 			}
 			tb.Children(func() {
 				ui.Image(c, a.modeLogo(m)).Size(20, 20)
-				ui.Text(c, tl(name)).FontSize(12.5).FontWeight(onOff(active, 600, 500)).
+				ui.Text(c, tl(name)).FontSize(12.5).FontWeight(boldWeight(onOff(active, 600, 500))).
 					TextColor(onOff(active, pal.strong, pal.text)).SingleLine()
 			})
 			if tb.Clicked() {
@@ -2475,7 +2509,7 @@ func (a *app) dockItem(c *ui.Context, g modeGroup, groupIdx int) (centerY float3
 		} else {
 			ui.Image(c, a.modeLogo(primary)).Size(26, 26)
 		}
-		ui.Text(c, tl(name)).FontSize(11).FontWeight(onOff(active, 600, 400)).TextColor(onOff(active, pal.strong, pal.text)).SingleLine()
+		ui.Text(c, tl(name)).FontSize(11).FontWeight(boldWeight(onOff(active, 600, 400))).TextColor(onOff(active, pal.strong, pal.text)).SingleLine()
 	})
 	if b.Clicked() {
 		a.edge = modeDock{}

@@ -28,7 +28,7 @@ const (
 	dmTop, dmLaneH = 14, 30 // default first lane offset and lane height
 	dmSize         = 18     // default font size in DIPs
 	dmWeightBold   = 700    // Bilibili-style bold default
-	dmWeightNormal = 500
+	dmWeightMedium = 500
 	dmAreaDefault  = 0.5 // half screen
 )
 
@@ -104,7 +104,7 @@ func dmBulletFromKey(k any) dmBullet {
 type danmakuStyle struct {
 	Speed   float64 // crossing speed multiplier relative to 1x (0.5..1.5)
 	Size    float32 // font size in DIPs (12..32)
-	Weight  int     // font weight: dmWeightBold (700) or dmWeightNormal (500)
+	Weight  int     // font weight, one of dmWeightChoices
 	Stroke  string  // dmStrokeThick, dmStrokeThin, dmStrokeShadow, dmStrokeNone
 	Opacity float32 // group opacity (dmMinOpacity..1.0)
 	Area    float32 // display height fraction (dmMinArea..1.0)
@@ -133,9 +133,11 @@ type dmChoice[T comparable] struct {
 }
 
 var (
-	dmWeightChoices = []dmChoice[int]{
+	dmWeightChoices = []dmChoice[int]{ // lightest first; 500 and 700 were all there was before #1560
+		{400, "常规"},
+		{dmWeightMedium, "中等"},
+		{600, "较粗"},
 		{dmWeightBold, "粗体"},
-		{dmWeightNormal, "常规"},
 	}
 	dmStrokeChoices = []dmChoice[string]{
 		{dmStrokeThick, "重墨"},
@@ -156,11 +158,8 @@ func normalizeDanmakuStyle(s danmakuStyle) danmakuStyle {
 	} else {
 		s.Size = max(dmMinSize, min(dmMaxSize, s.Size))
 	}
-	switch {
-	case s.Weight <= 0, s.Weight >= 600:
-		s.Weight = dmWeightBold
-	default:
-		s.Weight = dmWeightNormal
+	if !slices.ContainsFunc(dmWeightChoices, func(ch dmChoice[int]) bool { return ch.val == s.Weight }) {
+		s.Weight = defaultDanmakuStyle.Weight
 	}
 	switch s.Stroke {
 	case dmStrokeThick, dmStrokeThin, dmStrokeShadow, dmStrokeNone:
@@ -364,6 +363,7 @@ type dmField struct {
 	hasOwnBullet  bool
 	flight        time.Duration // flight duration used when these lanes were computed
 	size          float32       // font size used when these lanes were computed
+	font          string        // font family used when these lanes were computed
 	lanes         int           // active lane count used when these lanes were computed
 	merge         bool          // repeats merging when these lanes were computed
 	mergeText     bool          // and their counts in 同色括号, which are not as wide as pills
@@ -658,7 +658,7 @@ func (a *app) danmakuBadge(n int) *dmBadge {
 	b.l = ui.ShapeRichText([]ui.Span{
 		{Text: "×", Size: size * 0.62, Weight: 800, Italic: true, Color: b.ink},
 		{Text: strconv.Itoa(n), Size: size * 0.84, Weight: 900, Italic: true, Color: b.ink},
-	}, ui.Font{Size: size * 0.84, Weight: 900}, 0)
+	}, ui.Font{Family: a.dmFont, Size: size * 0.84, Weight: 900}, 0)
 	b.lw, b.lh = b.l.Size()
 	b.h = size * 1.02
 	b.w = b.lw + b.h*0.62
@@ -1182,9 +1182,9 @@ func flyDanmakuBulletsByRate[D any](a *app, f *dmField, list []D, key func(D) dm
 	merge := !a.dmMergeOff
 	wallNow, wallMoving := a.dmSprites.layerNow, a.dmSprites.layerMoving
 	f.sizeLanes(lanes)
-	if f.flight == 0 || f.size != st.Size || f.lanes != lanes || f.merge != merge || f.mergeText != a.dmMergeText || !slices.Equal(f.block, a.dmBlock) {
+	if f.flight == 0 || f.size != st.Size || f.font != a.dmFont || f.lanes != lanes || f.merge != merge || f.mergeText != a.dmMergeText || !slices.Equal(f.block, a.dmBlock) {
 		f.resetLayout()
-		f.flight, f.size, f.lanes, f.merge, f.mergeText, f.block = flightDur, st.Size, lanes, merge, a.dmMergeText, a.dmBlock
+		f.flight, f.size, f.font, f.lanes, f.merge, f.mergeText, f.block = flightDur, st.Size, a.dmFont, lanes, merge, a.dmMergeText, a.dmBlock
 	} else {
 		if f.hasAt {
 			delta := at - f.lastAt
@@ -1951,7 +1951,7 @@ func (a *app) danmakuTextSized(text string, size float32) *dmShaped {
 		sp.Color, sp.Shadow = ui.Color{}, shadow
 		spans[i] = sp
 	}
-	font := ui.Font{Size: st.Size, Weight: st.Weight}
+	font := ui.Font{Family: a.dmFont, Size: st.Size, Weight: st.Weight}
 	l := ui.ShapeRichText(spans, font, 0)
 	var outline *ui.TextLayout
 	if len(offsets) > 0 {
@@ -2130,7 +2130,7 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 	st := a.danmakuStyle()
 	ui.Column(c).Padding(6, 8).Gap(9).Children(func() {
 		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("弹幕设置")).FontSize(13).FontWeight(700).TextColor(white).Grow(1)
+			ui.Text(c, tl("弹幕设置")).FontSize(13).FontWeight(boldWeight(700)).TextColor(white).Grow(1)
 			if st != defaultDanmakuStyle {
 				r := ui.ButtonBase(c.Key(key + "-reset")).Height(22).PaddingX(7).Radius(6).Center().FocusRing(false).Label(tl("重置弹幕设置"))
 				if r.Hovered() {
@@ -2150,23 +2150,18 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 		})
 		ui.Column(c.Key(key + "-size")).Gap(5).Children(func() {
 			ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Text(c, tl("字号")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+				ui.Text(c, tl("字号")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted).Grow(1)
 				ui.Text(c, strconv.Itoa(int(st.Size))).FontSize(11.5).TextColor(vid.text)
-				bold := st.Weight >= dmWeightBold
-				if dmToggle(c, key+"-bold", "粗体", "字重：粗体", bold).Clicked() {
-					if bold {
-						st.Weight = dmWeightNormal
-					} else {
-						st.Weight = dmWeightBold
-					}
-					a.setDanmakuStyle(st)
-				}
 			})
 			size := float64(st.Size)
 			if dmSlider(c, key+"-size", "弹幕字号", &size, dmMinSize, dmMaxSize, 1) {
 				st.Size = float32(size)
 				a.setDanmakuStyle(st)
 			}
+		})
+		dmOptionRow(c, key+"-weight", "粗细", dmWeightChoices, st.Weight, func(v int) {
+			st.Weight = v
+			a.setDanmakuStyle(st)
 		})
 		var overBars func() // where danmakuBand places the comments: B站's, 人人's and MyTV's wide pictures
 		if a.mode == modeBili || a.mode == modeRenren || a.mode == modeTVBox || a.mode.isPlugin() {
@@ -2203,7 +2198,7 @@ func (a *app) danmakuSettingsPanel(c *ui.Context, key string, open *bool) {
 		})
 		ui.Text(c, tl("倍速播放时自动保持弹幕阅读速度")).FontSize(11).TextColor(vid.faint)
 		ui.Row(c.Key(key + "-filter")).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, tl("过滤")).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+			ui.Text(c, tl("过滤")).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted).Grow(1)
 			if dmToggle(c, key+"-merge", "合并重复", "合并重复弹幕", !a.dmMergeOff).Clicked() {
 				a.dmMergeOff = !a.dmMergeOff
 			}
@@ -2234,7 +2229,7 @@ func dmToggle(c *ui.Context, key, text, label string, on bool) ui.Element {
 		b.Background(ui.RGBA(255, 255, 255, 0.08))
 	}
 	return b.Children(func() {
-		ui.Text(c, tl(text)).FontSize(11).FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, white, vid.muted)).SingleLine()
+		ui.Text(c, tl(text)).FontSize(11).FontWeight(boldWeight(onOff(on, 700, 500))).TextColor(onOff(on, white, vid.muted)).SingleLine()
 	})
 }
 
@@ -2243,7 +2238,7 @@ func dmPercent(v float32) string { return strconv.Itoa(int(math.Round(float64(v)
 // dmSliderTitle is a slider's title in the danmaku popover, its value at the right.
 func dmSliderTitle(c *ui.Context, title, value string, extra func()) {
 	ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-		ui.Text(c, tl(title)).FontSize(11.5).FontWeight(600).TextColor(vid.muted).Grow(1)
+		ui.Text(c, tl(title)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted).Grow(1)
 		ui.Text(c, tl(value)).FontSize(11.5).TextColor(vid.text)
 		if extra != nil {
 			extra()
@@ -2276,7 +2271,7 @@ func dmSlider(c *ui.Context, key, label string, v *float64, lo, hi, step float64
 
 func dmOptionRow[T comparable](c *ui.Context, key, title string, choices []dmChoice[T], cur T, onPick func(T)) {
 	ui.Column(c.Key(key)).Gap(5).Children(func() {
-		ui.Text(c, tl(title)).FontSize(11.5).FontWeight(600).TextColor(vid.muted)
+		ui.Text(c, tl(title)).FontSize(11.5).FontWeight(boldWeight(600)).TextColor(vid.muted)
 		dmOptionButtons(c, key, title, choices, cur, onPick)
 	})
 }
@@ -2295,7 +2290,7 @@ func dmOptionButtons[T comparable](c *ui.Context, key, title string, choices []d
 				b.Background(ui.RGBA(255, 255, 255, 0.08))
 			}
 			b.Children(func() {
-				ui.Text(c, tl(ch.label)).FontSize(11.5).FontWeight(onOff(on, 700, 500)).TextColor(onOff(on, white, vid.text)).SingleLine()
+				ui.Text(c, tl(ch.label)).FontSize(11.5).FontWeight(boldWeight(onOff(on, 700, 500))).TextColor(onOff(on, white, vid.text)).SingleLine()
 			})
 			if b.Clicked() && !on {
 				onPick(ch.val)

@@ -95,7 +95,7 @@ func TestSettings(t *testing.T) {
 		t.Fatalf("抖音 playback speed: %v", a.playSpeed())
 	}
 	a.setVolume(0.4, false) // as the bar's volume
-	a.setDanmakuStyle(danmakuStyle{Speed: 0.75, Size: 21, Weight: dmWeightNormal, Stroke: dmStrokeThick, Opacity: 0.75, Area: 0.75})
+	a.setDanmakuStyle(danmakuStyle{Speed: 0.75, Size: 21, Weight: dmWeightMedium, Stroke: dmStrokeThick, Opacity: 0.75, Area: 0.75})
 	tt.Frame()
 	flushTestSettings(t, a)
 	b, err := os.ReadFile(file)
@@ -107,7 +107,7 @@ func TestSettings(t *testing.T) {
 	if !next.autoNext || next.volume != 0.4 || next.playSpeed() != 2 || next.dmOff {
 		t.Fatalf("read back: %+v", next.current())
 	}
-	if got := next.danmakuStyle(); got.Speed != 0.75 || got.Size != 21 || got.Weight != dmWeightNormal || got.Stroke != dmStrokeThick || got.Opacity != 0.75 || got.Area != 0.75 {
+	if got := next.danmakuStyle(); got.Speed != 0.75 || got.Size != 21 || got.Weight != dmWeightMedium || got.Stroke != dmStrokeThick || got.Opacity != 0.75 || got.Area != 0.75 {
 		t.Fatalf("danmaku style read back: %+v", got)
 	}
 }
@@ -265,13 +265,14 @@ func TestPlaybackSpeedSettings(t *testing.T) {
 }
 
 func TestVolumeStepSetting(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	a := withRoots(&app{pages: []*page{stub("推荐", 1)}})
 	a.loadSettings(file)
 	tt := newTester(a)
 	tt.Frame()
 	tt.Key(ui.Shift, ui.KeyMinus)
-	if a.volume != .9 {
+	if a.volume != .95 {
 		t.Fatalf("default volume down = %g", a.volume)
 	}
 	a.openSettings(settingsWatch)
@@ -287,7 +288,7 @@ func TestVolumeStepSetting(t *testing.T) {
 	for range 7 {
 		tt.Key(ui.Shift, ui.KeyMinus)
 	}
-	if a.volume != .83 || a.indicator.value != "83%" {
+	if a.volume != .88 || a.indicator.value != "88%" {
 		t.Fatalf("seven 1%% steps: volume %g, indicator %q", a.volume, a.indicator.value)
 	}
 	flushTestSettings(t, a)
@@ -296,14 +297,15 @@ func TestVolumeStepSetting(t *testing.T) {
 	tt = newTester(next)
 	tt.Frame()
 	tt.Key(ui.Shift, ui.KeyEqual)
-	if next.volume != .84 {
+	if next.volume != .89 {
 		t.Fatalf("volume up after reload = %g", next.volume)
 	}
 	flushTestSettings(t, next)
 }
 
 func TestVolumeStepBounds(t *testing.T) {
-	for _, tc := range []struct{ raw, want int }{{-1, 1}, {0, 10}, {26, 25}} {
+	t.Parallel()
+	for _, tc := range []struct{ raw, want int }{{-1, 1}, {0, 5}, {26, 25}} {
 		file := filepath.Join(t.TempDir(), "settings.json")
 		if err := os.WriteFile(file, []byte(fmt.Sprintf(`{"volumeStepPercent":%d}`, tc.raw)), 0o600); err != nil {
 			t.Fatal(err)
@@ -650,17 +652,17 @@ func TestDockLabelsSetting(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if err := tt.Click("侧栏显示文字开关"); err != nil {
-		t.Fatalf("settings missing 侧栏显示文字: %v; %q", err, tt.Texts())
-	}
+	clickScrolled(t, tt, "侧栏显示文字开关")
 	a.settingsOpen = false
 	tt.Move(600, 400)
 	tt.Frame()
 	if n := names(); n != 2 {
 		t.Fatalf("侧栏显示文字 on: 精选 should show as text under its icon: %d in %q", n, tt.Texts())
 	}
-	if on, _ := tt.Find("精选"); on.W > rest.W+0.5 {
-		t.Fatalf("侧栏显示文字 widened the dock: %v, at rest %v", on.W, rest.W)
+	// The dock ends as far past an entry as the entry starts past the dock.
+	dockRight := func(entry ui.Rect) float32 { return entry.X + entry.W + entry.X - dockLeft }
+	if on, _ := tt.Find("精选"); dockRight(on) > dockRight(rest)+0.5 {
+		t.Fatalf("侧栏显示文字 widened the dock: it ends at %v, at rest %v", dockRight(on), dockRight(rest))
 	}
 
 	flushTestSettings(t, a)
@@ -778,6 +780,7 @@ func TestSettingsSmartContextEntryAndQuickJump(t *testing.T) {
 }
 
 func TestSettingsHGWheelAction(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	if err := os.WriteFile(file, []byte(`{"volume":0.5}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -1035,6 +1038,7 @@ func TestSettingsKeysScopeFilterPills(t *testing.T) {
 }
 
 func TestSettingsPreserveUnknownFieldsOnSave(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	initial := `{
   "autoNext": true,
@@ -1097,6 +1101,7 @@ func TestSettingsPreserveUnknownFieldsOnSave(t *testing.T) {
 }
 
 func TestAlwaysShowTraySettingToggleAndPersistence(t *testing.T) {
+	t.Parallel()
 	file := filepath.Join(t.TempDir(), "settings.json")
 	factory, created := fakeTrayFactory()
 	a := withRoots(&app{

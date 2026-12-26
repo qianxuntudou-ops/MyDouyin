@@ -82,7 +82,7 @@ internal fun PlaySession.keepingWatchedFrom(previous: PlaySession?): PlaySession
 internal val PlaySession?.needsLegacyHevcWorkaround: Boolean
     get() = this != null && source == Mode.HONGGUO && legacyHevcDecoder &&
         when (videoCodec.trim().lowercase().replace("h.265", "h265").substringBefore('.')) {
-            "bytevc1", "hevc", "h265", "hvc1", "hev1" -> legacyAmlogic || legacyMstar
+            "bytevc1", "hevc", "h265", "hvc1", "hev1" -> legacyAmlogic
             else -> false
         }
 
@@ -140,6 +140,8 @@ class PlaybackController(
     private val youtubeSponsorBlock: () -> Boolean = { false },
     /** Whether this is a TV, whose old MediaTek decoders garble portrait 1080P without failing (#1030). */
     private val isTv: Boolean = false,
+    /** Whether the TV interface shows, which a box detected as a touch device gets too (#489). */
+    private val showsTv: () -> Boolean = { isTv },
 ) {
     var player: ExoPlayer? by mutableStateOf(null)
         private set
@@ -509,8 +511,11 @@ class PlaybackController(
             sponsorDone.clear()
             sponsorSkip = null
         }
-        val sameHongguoDrama = sameItem && session.source == Mode.HONGGUO
-        if (!sameEpisode && !sameHongguoDrama && !landscapeLocked) manualLandscape = null
+        // A series keeps the way it was turned from episode to episode (#673, #1542). MyTV may open the next one
+        // on another site, under that site's id. B 站's parts are videos of their own.
+        val sameSeries = previous?.source == session.source && session.source != Mode.BILI &&
+            (sameItem || this.request?.id == request.id)
+        if (!sameEpisode && !sameSeries && !landscapeLocked) manualLandscape = null
         measuredAspect = null
         embeddedAudioTracks = emptyList()
         if (session.source != Mode.BILI || session.isLive != previous?.isLive) biliAudioOnly = false
@@ -541,7 +546,9 @@ class PlaybackController(
         } else {
             clearPendingTailSeek()
             var start = if (session.isLive) 0 else (startAtSec ?: session.resumePositionSec)
-            if (!session.isLive && settings().skipIntroOutro && session.skipIntroSec > 0 && start < session.skipIntroSec) start = session.skipIntroSec
+            // As on the desktop, a rule longer than the episode is left alone.
+            val hasIntro = session.durationSec == 0 || session.durationSec > session.skipIntroSec + 15
+            if (!session.isLive && settings().skipIntroOutro && hasIntro && start < session.skipIntroSec) start = session.skipIntroSec
             resumeAtMs = start * 1000L
         }
         firstFrameAnchorMs = resumeAtMs
@@ -623,8 +630,8 @@ class PlaybackController(
         if (player == null || s.isLive || s.source == Mode.XIMALAYA) return false
         // Software decoding was the way to keep the quality (#1030); failing too, the quality goes.
         if (builtSoftwareVideo && s.decodesInSoftware) return softwareDecodeFailed(s, reason, failed)
-        // A format past every decoder's declared profile or level fails the same way on a fresh
-        // player, as High@5.2 AVC on MTK tablets (#930): step down at once instead. Not one that has
+        // A format past every decoder's declared profile or level that none would start on fails the same
+        // way on a fresh player, as High@5.2 AVC on MTK tablets (#930): step down at once instead. Not one that has
         // played here: 红果 declares Level 5.1 at every quality, past what old TV decoders claim, so a
         // single failure between episodes took 1080P to 720P, and the next one to 540P (#1278).
         val beyondDecoders = beyondDevice && failed?.decodeKey !in playedFormats
@@ -717,8 +724,8 @@ class PlaybackController(
 
     /**
      * Software decoding of [s] failed, fell behind or is not there (#1030): back to hardware at the finest
-     * lower quality, which later titles from the source start at. With nothing lower, software stays, the
-     * best this device does, and false says nothing changed.
+     * lower quality, for this title alone. With nothing lower, software stays, the best this device
+     * does, and false says nothing changed.
      */
     private fun softwareDecodeFailed(s: PlaySession, reason: String, failed: Format?): Boolean {
         diagnostics.record("software_decode_failed $reason")
@@ -779,6 +786,7 @@ class PlaybackController(
      * surface first, so a new player on the same view does not find it still connected (#930).
      */
     private fun releasePlayer(p: ExoPlayer) {
+        tvAudioFocus?.stopAsking()
         p.removeListener(listener)
         p.addListener(releaseWatch)
         p.clearVideoSurface()
@@ -849,7 +857,11 @@ class PlaybackController(
             val recovered = when {
                 !s.isLive -> onVodCodecOrFreezeError(
                     s, e.errorCodeName, video?.rendererFormat ?: player?.videoFormat,
-                    beyondDevice = video?.rendererFormatSupport == C.FORMAT_EXCEEDS_CAPABILITIES,
+                    // Only a decoder that would not start proves the declared limit. One that broke while decoding
+                    // had taken the stream: an MTK TV plays HEVC past the level it declares, and a single
+                    // failure there cost playable videos their quality (#1546).
+                    beyondDevice = e.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED &&
+                        video?.rendererFormatSupport == C.FORMAT_EXCEEDS_CAPABILITIES,
                 )
                 renderer == null || video != null -> onLiveDecodeFailure(s, e.errorCodeName)
                 else -> false
@@ -1106,20 +1118,17 @@ class PlaybackController(
             }
             if (rebuildPlayer(s, "manual_retry", play = true)) return
         }
-        val next = !p.playWhenReady
-        if (next) pausedForSleep = false
-        p.playWhenReady = next
-        if (!next) {
-            isPlaying = false
-            if (!switching && !endedFired) reportProgress(flush = true)
-        }
-        syncAudioService()
+        playWhenReady(!p.playWhenReady || tvAudioFocus?.heldBack == true)
     }
 
     fun playWhenReady(playing: Boolean) {
-        if (playing) pausedForSleep = false
+        if (playing) {
+            pausedForSleep = false
+            tvAudioFocus?.playPressed()
+        }
         player?.playWhenReady = playing
         if (!playing) {
+            tvAudioFocus?.stopAsking()
             isPlaying = false
             if (!switching && !endedFired) reportProgress(flush = true)
         }
@@ -1322,7 +1331,17 @@ class PlaybackController(
         loudnessProcessor?.targetGain = if (prefs.loudnessNorm && !s.isLive && s.volumeGain > 0f) s.volumeGain else 1f
     }
 
+    private var tvAudioFocus: TvAudioFocus? = null
+    /** This TV's system does not share audio focus (#1490): the players built from here on do not ask for it. */
+    private var focusGivenUp = false
+
+    private fun onFocusGivenUp() {
+        focusGivenUp = true
+        diagnostics.onFocusGivenUp()
+    }
+
     private fun build(): ExoPlayer {
+        val managesFocus = !(focusGivenUp && showsTv())
         val renderers = buildRenderersFactory()
         var selector = MediaCodecSelector.DEFAULT
         if (session.needsLegacyHevcWorkaround) selector = amlogicCodecSelector(selector)
@@ -1338,7 +1357,7 @@ class PlaybackController(
             .build()
         return ExoPlayer.Builder(context, renderers)
             .setLoadControl(load)
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), managesFocus)
             .setHandleAudioBecomingNoisy(true)
             .setSeekBackIncrementMs(10_000)
             .setSeekForwardIncrementMs(10_000)
@@ -1346,7 +1365,13 @@ class PlaybackController(
             .build()
             .also {
                 it.addListener(listener)
-                diagnostics.attach(it)
+                loudnessProcessor?.follow(it)
+                diagnostics.attach(it, managesFocus)
+                tvAudioFocus = if (!managesFocus) null else TvAudioFocus(
+                    it, showsTv, clockMs, ::onFocusGivenUp,
+                    canAskAgain = { !switching && !pausedForSleep && !suspendedInBackground && !heldInBackground && error == null },
+                    onAskAgain = { diagnostics.record("audio_focus_asked_again") },
+                ).also(it::addListener)
                 it.addAnalyticsListener(DecoderSizeWatch(isTv, ::onDecoderSizeUnsupported))
                 it.videoScalingMode = videoScaling
                 player = it
@@ -1442,7 +1467,8 @@ class PlaybackController(
                     loadedSegments.remove(i)
                     return@launch
                 }
-                if (session?.sessionId == s.sessionId) {
+                // Offline episodes all have an empty session id; their endpoints differ.
+                if (session?.sessionId == s.sessionId && session?.danmaku == s.danmaku) {
                     danmaku.add(items)
                     vodDanmaku = vodDanmaku.of(s.sessionId).copy(items = danmaku.loaded())
                 }
@@ -1586,13 +1612,17 @@ class PlaybackController(
                 sponsorTick(p.currentPosition)
                 // Skip the outro: treat reaching it like the end.
                 val dur = durationMs()
-                if (!s.isLive && settings().skipIntroOutro && s.skipOutroSec > 0 && dur > 0 &&
-                    p.currentPosition >= dur - s.skipOutroSec * 1000L
-                ) fireEnded()
+                if (!s.isLive && settings().skipIntroOutro && inOutro(p.currentPosition, dur, s.skipOutroSec)) fireEnded()
                 if (!s.isLive && dur > 0 && p.currentPosition >= dur - EPISODE_TAIL_MS) markEpisodeWatched()
                 if (++ticks % 15 == 0 && p.isPlaying) reportProgress()
             }
         }
+    }
+
+    /** The title playing skips [introSec] and [outroSec] from now on (#1542). */
+    internal fun setSkip(id: String, introSec: Int, outroSec: Int) {
+        val s = session?.takeIf { it.id == id } ?: return
+        session = s.copy(skipIntroSec = introSec, skipOutroSec = outroSec)
     }
 
     /** The skip just made by 空降助手, offering 撤销 for [SPONSOR_UNDO_MS]; null when none is. */
@@ -1669,7 +1699,8 @@ class PlaybackController(
             durationSec = dur,
             progressSec = pos,
             episode = if (s.episodes.isNotEmpty()) s.currentEpisodeIndex + 1 else base.episode,
-            totalEpisodes = s.episodes.size.takeIf { it > 0 } ?: base.totalEpisodes,
+            // A download's session lists only the episodes downloaded.
+            totalEpisodes = s.episodes.size.takeIf { it > 0 && s.sessionId.isNotEmpty() } ?: base.totalEpisodes,
         )
         val episode = s.episodes.firstOrNull { it.index == s.currentEpisodeIndex }
         val report = ProgressReport(
@@ -1677,7 +1708,7 @@ class PlaybackController(
             source = s.source,
             id = s.id,
             episodeIndex = r.episodeIndex.takeIf { s.episodes.isEmpty() } ?: s.currentEpisodeIndex,
-            episodeId = if (s.source == Mode.HONGGUO) episode?.id.orEmpty() else "",
+            episodeId = if (s.source == Mode.HONGGUO) episode?.id ?: r.episodeId else "",
             ref = episode?.ref ?: 0,
             positionSec = pos,
             durationSec = dur,
@@ -1712,6 +1743,12 @@ class PlaybackController(
         const val BACKGROUND_HOLD_MS = 90_000L
         private const val TAIL_SEEK_TOLERANCE_MS = 1_000L
         private const val MAX_LIVE_ECHOES = 8
+
+        /** Whether [positionMs] is in the last [outroSec] of an episode long enough to have them, as on the desktop. */
+        internal fun inOutro(positionMs: Long, durationMs: Long, outroSec: Int): Boolean {
+            val outroMs = outroSec * 1000L
+            return outroMs > 0 && durationMs > outroMs + 30_000 && positionMs >= durationMs - outroMs
+        }
 
         internal fun targetBufferBytes(isLowRamDevice: Boolean): Int =
             if (isLowRamDevice) LOW_RAM_TARGET_BUFFER_BYTES else DEFAULT_TARGET_BUFFER_BYTES

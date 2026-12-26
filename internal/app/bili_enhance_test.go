@@ -20,6 +20,7 @@ import (
 )
 
 func TestBiliAppRecommendDefaultTogglePersistenceAndWebFallback(t *testing.T) {
+	t.Parallel()
 	var (
 		appCalls atomic.Int32
 		webCalls atomic.Int32
@@ -107,8 +108,10 @@ func TestBiliAppRecommendDefaultTogglePersistenceAndWebFallback(t *testing.T) {
 }
 
 func TestBiliCardDislikeMuteTopicBlockUPSyncPersistenceAndManageUI(t *testing.T) {
+	t.Parallel()
 	var (
 		mu         sync.Mutex
+		appCalls   atomic.Int32
 		blockCalls []struct {
 			mid     int64
 			blocked bool
@@ -118,8 +121,8 @@ func TestBiliCardDislikeMuteTopicBlockUPSyncPersistenceAndManageUI(t *testing.T)
 	svc := &stubBiliService{
 		loggedIn: true,
 		account:  bili.Account{MID: 10001, Name: "测试用户"},
-		appRecommendFn: func(_ context.Context, idx int, _ bool) ([]bili.Video, error) {
-			if idx <= 1 {
+		appRecommendFn: func(_ context.Context, _ int, _ bool) ([]bili.Video, error) {
+			if appCalls.Add(1) == 1 {
 				return []bili.Video{
 					{
 						AID: 1, BVID: "BV1app000001", CID: 11,

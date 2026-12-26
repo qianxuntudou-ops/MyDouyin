@@ -166,7 +166,7 @@ func TestTVBoxLocalT3ToggleAndMixedSites(t *testing.T) {
 	toggle(true)
 	_, libraryErr := a.Feed(ctx, FeedQuery{Channel: "library"})
 	_, searchErr := a.Search(ctx, "电影", "")
-	_, titleErr := a.(*tvboxMode).find(ctx, "电影")
+	_, _, _, titleErr := a.(*tvboxMode).openTitle(ctx, "电影")
 	for _, err := range []error{libraryErr, searchErr, titleErr} {
 		if err == nil || asError(err).Code != "unsupported" || !strings.Contains(err.Error(), "Python") {
 			t.Fatalf("script-only subscription: %v", err)
@@ -180,7 +180,7 @@ func TestTVBoxLocalT3ToggleAndMixedSites(t *testing.T) {
 	add("/only")
 	for range 2 {
 		_, err := a.Search(ctx, "电影", "")
-		if err == nil || asError(err).Action != ActionRetry || !strings.Contains(err.Error(), "本机") {
+		if err == nil || asError(err).Action != ActionRetry || !strings.Contains(err.Error(), "本机") || !strings.Contains(err.Error(), "init：LinkageError") {
 			t.Fatalf("local failure: %v", err)
 		}
 	}

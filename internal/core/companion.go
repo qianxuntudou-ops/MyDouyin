@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -18,12 +19,14 @@ import (
 	"syscall"
 	"time"
 
+	"douyin/internal/comic"
 	"douyin/internal/companion"
 	"douyin/internal/davsync"
 	"douyin/internal/dy"
 	"douyin/internal/fq"
 	"douyin/internal/hub"
 	"douyin/internal/live"
+	"douyin/internal/plugin"
 	"douyin/internal/tvbox"
 )
 
@@ -552,6 +555,8 @@ type companionDesktopSettings struct {
 	DanmakuBlock []string        `json:"danmakuBlock,omitempty"`
 	TTS          json.RawMessage `json:"tts,omitempty"`
 	FQTTS        json.RawMessage `json:"fqTTS,omitempty"`
+	// PluginMarketURLs are the desktop's own plugin-market sources (syncMarketSources).
+	PluginMarketURLs []string `json:"pluginMarketURLs,omitempty"`
 }
 
 type companionSnapshot struct {
@@ -568,6 +573,8 @@ type appliedCompanionManifest struct {
 	ManagedFiles []string `json:"managedFiles,omitempty"`
 	ManagedProxy bool     `json:"managedProxy,omitempty"`
 	ManagedTTS   bool     `json:"managedTTS,omitempty"`
+	// MarketSources are the plugin-market sources the sync set here.
+	MarketSources []string `json:"marketSources,omitempty"`
 }
 
 func safeSnapshotName(peerID string) string {
@@ -720,7 +727,7 @@ func (c *Core) updateCompanionSnapshotCaps(peerID string, caps []string) {
 
 func isAdditiveOrSettingsPath(rel string) bool {
 	return rel == "Douyin/settings.json" || rel == "Douyin/live-follows.json" || rel == "Douyin/fanqie/fanqie-shelf.json" ||
-		davsync.IsAccountList(rel) || rel == tvboxStatePath || companion.IsPluginAuthOrStatePath(rel)
+		davsync.IsAccountList(rel) || rel == tvboxStatePath || companion.IsPluginAuthOrStatePath(rel) || comic.IsSyncPath(rel)
 }
 
 // tvboxStatePath holds the TVBox sources and the network-drive libraries a
@@ -761,7 +768,7 @@ func (c *Core) syncCompanion(ctx context.Context) (syncResult, error) {
 	if !paired {
 		return syncResult{}, companion.ErrNotPaired
 	}
-	exp, err := c.comp.client.Export(ctx, companion.PartConfig, companion.PartSessions)
+	exp, err := c.comp.client.Export(ctx, companion.PartConfig, companion.PartSessions, companion.PartComic)
 	if err != nil {
 		return syncResult{}, err
 	}
@@ -826,13 +833,44 @@ func (c *Core) applyCompanionFilesLocked(peerID string, files []companion.File, 
 	if err != nil {
 		return n, err
 	}
+	sources, err := c.syncMarketSources(prev.MarketSources, ds.PluginMarketURLs)
+	if err != nil {
+		return n, err
+	}
 	_ = c.saveAppliedManifest(appliedCompanionManifest{
-		PeerID:       peerID,
-		ManagedFiles: managed,
-		ManagedProxy: setProxy,
-		ManagedTTS:   setTTS,
+		PeerID:        peerID,
+		ManagedFiles:  managed,
+		ManagedProxy:  setProxy,
+		ManagedTTS:    setTTS,
+		MarketSources: sources,
 	})
 	return n, nil
+}
+
+// syncMarketSources puts a companion's plugin-market sources in place of
+// brought, those the last sync set here, and returns the ones it set. Phones
+// and TVs have no page to remove a source, so one removed on the desktop goes
+// with the sync; a source set on this device alone stays.
+func (c *Core) syncMarketSources(brought, sources []string) ([]string, error) {
+	cur := c.env.settings.Get().PluginMarketURLs
+	var next, set []string
+	for _, u := range cur {
+		if !slices.Contains(brought, u) {
+			next = append(next, u)
+		}
+	}
+	for _, u := range sources {
+		if !slices.Contains(next, u) {
+			next = append(next, u)
+			set = append(set, u)
+		}
+	}
+	if slices.Equal(next, cur) {
+		return set, nil
+	}
+	b, _ := json.Marshal(map[string]any{"pluginMarketURLs": next})
+	_, err := c.applySettings(b)
+	return set, err
 }
 
 // douyinLoginFrom tells whether the Douyin login in use is the one peerID's
@@ -882,6 +920,9 @@ func (c *Core) importFilesWithCleanup(files []companion.File, ds companionDeskto
 		c.profileMu.Unlock()
 	}()
 	c.resetModes()
+	if c.plugins != nil {
+		_ = c.plugins.Close()
+	}
 	valid = davsync.MergeAccountLists(valid, func(rel string) []byte {
 		b, _ := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
 		return b
@@ -952,6 +993,13 @@ func (c *Core) importFilesWithCleanup(files []companion.File, ds companionDeskto
 			}
 		}
 		dest := filepath.Join(root, filepath.FromSlash(rel))
+		if comic.IsSyncPath(rel) {
+			if err := comic.MergeSyncFile(filepath.Join(root, "Douyin"), f); err != nil {
+				return n, managed, setProxy, setTTS, err
+			}
+			n++
+			continue
+		}
 		if pluginID, ok := companion.PluginSessionIDFromPath(rel); ok {
 			if !companion.InspectPluginSession(pluginID, f.Data).LoggedIn {
 				continue
@@ -962,12 +1010,22 @@ func (c *Core) importFilesWithCleanup(files []companion.File, ds companionDeskto
 			n++
 			continue
 		}
-		if _, ok := companion.PluginSecretsIDFromPath(rel); ok {
-			if !companion.HasPluginSecrets(f.Data) {
-				continue
+		// The companion's settings, keys and history of a plugin join this
+		// device's, its own winning where both have an item.
+		if companion.IsPluginAuthOrStatePath(rel) {
+			var err error
+			if strings.HasSuffix(rel, "-history.json") {
+				err = plugin.MergeHistoryFile(dest, f.Data)
+			} else {
+				var out []byte
+				kept, _ := os.ReadFile(dest)
+				if out, _, err = companion.MergePluginState(rel, kept, f.Data); err == nil {
+					err = writeFileAtomic(dest, out)
+				}
 			}
-			if err := writeFileAtomic(dest, f.Data); err != nil {
-				return n, managed, setProxy, setTTS, err
+			if err != nil { // one bad file does not stop the rest
+				log.Printf("companion: merge %s: %v", rel, err)
+				continue
 			}
 			n++
 			continue
@@ -1070,22 +1128,24 @@ func nonNullRawJSON(raw json.RawMessage) json.RawMessage {
 
 func parseDesktopSettings(raw []byte) (companionDesktopSettings, error) {
 	var d struct {
-		ProxyURL     string          `json:"proxyUrl"`
-		TikTokRegion string          `json:"tiktokRegion"`
-		DanmakuBlock []string        `json:"danmakuBlock"`
-		TTS          json.RawMessage `json:"tts"`
-		FQTTS        json.RawMessage `json:"fqTTS"`
+		ProxyURL         string          `json:"proxyUrl"`
+		TikTokRegion     string          `json:"tiktokRegion"`
+		DanmakuBlock     []string        `json:"danmakuBlock"`
+		TTS              json.RawMessage `json:"tts"`
+		FQTTS            json.RawMessage `json:"fqTTS"`
+		PluginMarketURLs []string        `json:"pluginMarketURLs"`
 	}
 	if err := json.Unmarshal(raw, &d); err != nil {
 		return companionDesktopSettings{}, errors.New("电脑设置读不出来")
 	}
 	return companionDesktopSettings{
-		HasSettings:  true,
-		ProxyURL:     d.ProxyURL,
-		TikTokRegion: d.TikTokRegion,
-		DanmakuBlock: d.DanmakuBlock,
-		TTS:          nonNullRawJSON(d.TTS),
-		FQTTS:        nonNullRawJSON(d.FQTTS),
+		HasSettings:      true,
+		ProxyURL:         d.ProxyURL,
+		TikTokRegion:     d.TikTokRegion,
+		DanmakuBlock:     d.DanmakuBlock,
+		TTS:              nonNullRawJSON(d.TTS),
+		FQTTS:            nonNullRawJSON(d.FQTTS),
+		PluginMarketURLs: normalizeMarketSources(d.PluginMarketURLs),
 	}, nil
 }
 

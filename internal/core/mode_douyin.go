@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"douyin/internal/hub"
 	"douyin/internal/media"
 	"douyin/internal/tiktok"
+	"unicode/utf8"
 )
 
 func init() { constructors[ModeDouyin] = newDYMode }
@@ -109,7 +111,9 @@ const (
 	dyVODStaleTTL            = 10 * time.Minute
 	dyDislikesFile           = "douyin-disliked.json"
 	maxDouyinDislikes        = 500
-	dyFilteredPages          = 3 // pages in a row a feed's filters may empty before it answers with none
+	dyFeedSeenFile           = "douyin-feed-seen.json"
+	maxDouyinFeedSeen        = 3000 // as many as the desktop keeps
+	dyFilteredPages          = 3    // pages in a row a feed's filters may empty before it answers with none
 )
 
 // dyMode is MyDouyin: dy's client, its writes through the broker's page
@@ -138,6 +142,9 @@ type dyMode struct {
 	disliked       []string // newest first, replaced only after a successful write
 	dm             dyDMState
 
+	seenMu   sync.Mutex
+	feedSeen []string // what 推荐 and App 推荐 showed, oldest first
+
 	emojiMu        sync.Mutex
 	emojiList      []dy.Emoji
 	emojiMap       map[string]string
@@ -160,7 +167,12 @@ func newDYMode(e *env) (adapter, error) {
 	if raw, err := os.ReadFile(filepath.Join(e.dataDir, dyDislikesFile)); err == nil && json.Unmarshal(raw, &disliked) != nil {
 		disliked = nil
 	}
+	var seen []string
+	if raw, err := os.ReadFile(filepath.Join(e.dataDir, dyFeedSeenFile)); err == nil && json.Unmarshal(raw, &seen) != nil {
+		seen = nil
+	}
 	return &dyMode{
+		feedSeen:  seen,
 		disliked:  disliked[:min(len(disliked), maxDouyinDislikes)],
 		e:         e,
 		c:         c,
@@ -368,7 +380,7 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 		if !m.signedIn() {
 			return FeedPage{}, ErrNeedLogin("登录抖音后查看观看历史")
 		}
-		start = m.api().History
+		start = func() dy.Pager[dy.Video] { return dy.WithWatched(m.api().History(), m.localLiveHistory) }
 	case "live":
 		start = m.c.LiveRooms
 	default:
@@ -389,8 +401,19 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 	if err != nil {
 		return FeedPage{}, dyErr(err)
 	}
+	var repeats []MediaCard
+	if dyRecommends(q.Channel) {
+		readPage := read
+		read = func(cursor string) ([]dy.Video, []MediaCard, string, error) {
+			vs, cards, next, err := readPage(cursor)
+			fresh, shown := m.takeUnseen(cards)
+			repeats = prependUniqueCards(repeats, shown)
+			return vs, fresh, next, err
+		}
+		items, repeats = m.takeUnseen(items)
+	}
 	// An empty page would end a client's list: read on past one whose every
-	// video is left out, such as a blocked author's (#1373).
+	// video is left out, such as a blocked author's (#1373) or one shown before.
 	for range dyFilteredPages {
 		if len(items) > 0 || len(vs) == 0 || next == "" {
 			break
@@ -400,6 +423,9 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			break // next still reads that page
 		}
 		vs, items, next = more, cards, cursor
+	}
+	if len(items) == 0 {
+		items = repeats // nothing new in all of them: better seen before than an empty 推荐
 	}
 	if q.Channel == "picks" {
 		for i := range items {
@@ -418,20 +444,68 @@ func (m *dyMode) Feed(ctx context.Context, q FeedQuery) (FeedPage, error) {
 			items = prependUniqueCards(liveCards, items)
 		}
 	}
-	if q.Channel == "history" && q.Cursor == "" {
-		if liveCards := m.localLiveHistoryCards(); len(liveCards) > 0 {
-			items = prependUniqueCards(liveCards, items)
+	if q.Channel == "history" {
+		for i := range items {
+			if items[i].IsLive && items[i].Subtitle == "" {
+				items[i].Subtitle = "直播"
+			}
 		}
 	}
 	return FeedPage{Items: items, Filters: filters, NextCursor: next, HasMore: next != ""}, nil
 }
 
+// dyRecommends reports whether channel is 推荐 or App 推荐, which follow the same rules.
+func dyRecommends(channel string) bool {
+	return channel == "" || channel == "recommend" || channel == "app"
+}
+
+// takeUnseen parts cards into those 推荐 has not shown before, in this run or
+// an earlier one, which it writes down as shown, and the rest. Douyin leaves
+// out only what it served lately or was told is watched, so a video came back
+// after a refresh or a restart (#1521), as on the desktop (#192). A live room
+// goes on, and may well be worth showing again.
+func (m *dyMode) takeUnseen(cards []MediaCard) (fresh, shown []MediaCard) {
+	m.seenMu.Lock()
+	defer m.seenMu.Unlock()
+	seen := make(map[string]bool, len(m.feedSeen))
+	for _, id := range m.feedSeen {
+		seen[id] = true
+	}
+	before := len(m.feedSeen)
+	for _, card := range cards {
+		if seen[card.ID] {
+			shown = append(shown, card)
+			continue
+		}
+		fresh = append(fresh, card)
+		if !card.IsLive {
+			seen[card.ID] = true
+			m.feedSeen = append(m.feedSeen, card.ID)
+		}
+	}
+	if len(m.feedSeen) == before {
+		return fresh, shown
+	}
+	m.feedSeen = slices.Clone(m.feedSeen[max(0, len(m.feedSeen)-maxDouyinFeedSeen):])
+	if m.e.dataDir != "" {
+		raw, err := json.Marshal(m.feedSeen)
+		if err == nil {
+			err = writeFileAtomic(filepath.Join(m.e.dataDir, dyFeedSeenFile), raw)
+		}
+		if err != nil {
+			log.Printf("dy: keep what 推荐 showed: %v", err)
+		}
+	}
+	return fresh, shown
+}
+
 // feedCards is vs as channel's cards. 推荐, App 推荐 and 精选 leave out 不感兴趣's
 // videos, one by one, and live rooms where 跳过直播 is on. As on the desktop
 // (#908, #909), the first two also leave out 已屏蔽作者's and, where 跳过广告带货
-// is on, ads, which 精选 does only when asked to (#1373).
+// is on, ads, which 精选 does only when asked to (#1373). 屏蔽关键词 work in all
+// three (#1479); what the viewer asked for (搜索, 作者主页, 历史...) keeps them.
 func (m *dyMode) feedCards(ctx context.Context, channel string, vs []dy.Video) []MediaCard {
-	feed := channel == "" || channel == "recommend" || channel == "app"
+	feed := dyRecommends(channel)
 	if !feed && channel != "picks" {
 		return m.cards(ctx, vs, false)
 	}
@@ -441,7 +515,7 @@ func (m *dyMode) feedCards(ctx context.Context, channel string, vs []dy.Video) [
 	disliked := m.disliked
 	m.mu.Unlock()
 	vs = slices.DeleteFunc(slices.Clone(vs), func(v dy.Video) bool {
-		return feed && set.DouyinFilter.rejects(v) || skipAds && v.SkippedAsAd(set.DouyinFilter.Commerce) ||
+		return feed && set.DouyinFilter.rejects(v) || v.HasKeyword(set.DouyinFilter.Keywords) || skipAds && v.SkippedAsAd(set.DouyinFilter.Commerce) ||
 			slices.Contains(disliked, cardID(v))
 	})
 	return m.cards(ctx, vs, set.SkipLive)
@@ -646,12 +720,14 @@ func (m *dyMode) followLiveCards(rooms []dy.Video) []MediaCard {
 	return out
 }
 
-func (m *dyMode) localLiveHistoryCards() []MediaCard {
+// localLiveHistory is the live rooms watched on this device, which Douyin's
+// own history leaves out, the latest first.
+func (m *dyMode) localLiveHistory() []dy.Video {
 	if m.e == nil || m.e.hub == nil {
 		return nil
 	}
 	recent := m.e.hub.Recent(0)
-	var out []MediaCard
+	var out []dy.Video
 	seen := map[string]bool{}
 	for _, it := range recent {
 		if it.Source != hub.Douyin || (!it.Live && !strings.HasPrefix(it.ID, "live:")) {
@@ -662,23 +738,16 @@ func (m *dyMode) localLiveHistoryCards() []MediaCard {
 			continue
 		}
 		seen[it.ID] = true
-		v := dy.Video{
-			ID:       it.ID,
-			Desc:     firstNonEmptyString(it.Title, it.Author+"的直播"),
-			Author:   it.Author,
-			AuthorID: it.UID,
-			Cover:    it.Cover,
-			Poster:   it.Cover,
-			Live:     &dy.Live{RoomID: rid, WebRID: rid},
-		}
-		m.videos.put(it.ID, v)
-		card := shortCard(m.e, ModeDouyin, v)
-		card.IsLive = true
-		card.Badge = "直播"
-		if card.Subtitle == "" {
-			card.Subtitle = "直播"
-		}
-		out = append(out, card)
+		out = append(out, dy.Video{
+			ID:        it.ID,
+			Desc:      firstNonEmptyString(it.Title, it.Author+"的直播"),
+			Author:    it.Author,
+			AuthorID:  it.UID,
+			Cover:     it.Cover,
+			Poster:    it.Cover,
+			WatchedAt: it.WatchedAt,
+			Live:      &dy.Live{RoomID: rid, WebRID: rid},
+		})
 	}
 	return out
 }
@@ -1351,7 +1420,7 @@ func (m *dyMode) readErr(err error) error {
 			Code:    "need_verify",
 			Message: "抖音要求先完成验证：在本机打开抖音页面完成验证后会自动重试，也可以在配对的电脑上打开 MyDouyin 刷一下抖音再试",
 			Action:  ActionCompanion,
-			Verify:  &VerifyChallenge{PageURL: dy.LoginURL, ProbeURL: ve.URL},
+			Verify:  &VerifyChallenge{PageURL: dy.LoginURL, ProbeURL: ve.URL, ProbeHeaders: ve.Headers},
 		}
 	}
 	return dyErr(err)
@@ -2152,7 +2221,8 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	if !dy.LoggedIn(cs) {
 		return AuthState{}, errBadRequest("这份 Cookie 里没有 sessionid，不是登录后的抖音 Cookie")
 	}
-	if ok, err := m.c.CheckLogin(cs); err == nil && !ok {
+	self, err := m.c.LoginOwner(cs)
+	if err == nil && self.ID == "" {
 		return AuthState{}, ErrNeedLogin("这份抖音 Cookie 已失效，请重新登录后再导出")
 	}
 	if dy.SessionOf(cs) != dy.SessionOf(m.c.CurrentCookies()) {
@@ -2163,9 +2233,8 @@ func (m *dyMode) ImportAuth(_ context.Context, raw []byte) (AuthState, error) {
 	if err := m.c.SaveCookies(cs); err != nil {
 		return AuthState{}, err
 	}
-	var self dy.User
-	if u, err := m.c.Self(); err == nil {
-		self = u
+	if self.ID == "" { // the check was inconclusive: the page may tell
+		self, _ = m.c.Self()
 	}
 	m.mu.Lock()
 	m.account, m.selfSecUID, m.selfAvatar = self.Name, self.ID, self.Avatar
@@ -2559,6 +2628,50 @@ func pubDay(v dy.Video) string {
 	return v.Created.Format("2006-01-02")
 }
 
+var (
+	descTag = regexp.MustCompile(`[#＃]([^\s#＃@，。！？、；：,!?;:…｜|]+)`)
+	// Tags that enter a video in a campaign or ask for views say nothing of what is in it.
+	campaignTag = regexp.MustCompile(`(?i)计划|征稿|热门|抖音小助手|^dou\+?$`)
+	descClause  = regexp.MustCompile(`[^\s，。！？、；：,!?;:…｜|~～]+`)
+	descNames   = regexp.MustCompile(`[#＃@][^\s#＃@]*`)
+)
+
+// relatedSearches is what to search for more like v, the likeliest first, for
+// a client to offer when search opens from it (#1491): Douyin's own words for
+// it, its #话题 and its author. A video with neither words nor tags gives the
+// start of its caption; a live room's streamer comes first, its title being
+// no search.
+func relatedSearches(v dy.Video) (out []string) {
+	const maxWords, maxTags, maxClause = 6, 3, 16
+	add := func(word string) bool {
+		word = strings.Trim(strings.TrimSpace(word), "《》「」【】“”\"")
+		if word == "" || slices.ContainsFunc(out, func(o string) bool { return strings.EqualFold(o, word) }) {
+			return false
+		}
+		out = append(out, word)
+		return true
+	}
+	if v.Live != nil {
+		add(v.Author)
+	}
+	for _, w := range v.SearchWords[:min(len(v.SearchWords), maxWords)] {
+		add(w)
+	}
+	tags := 0
+	for _, m := range descTag.FindAllStringSubmatch(v.Desc, -1) {
+		if tags < maxTags && !campaignTag.MatchString(m[1]) && add(m[1]) {
+			tags++
+		}
+	}
+	if len(out) == 0 {
+		if clause := descClause.FindString(descNames.ReplaceAllString(v.Desc, " ")); utf8.RuneCountInString(clause) <= maxClause {
+			add(clause)
+		}
+	}
+	add(v.Author)
+	return out
+}
+
 func shortCard(e *env, mode Mode, v dy.Video) MediaCard {
 	extra := map[string]any{"likes": v.Likes, "comments": v.Comments}
 	if v.Collects > 0 {
@@ -2578,6 +2691,9 @@ func shortCard(e *env, mode Mode, v dy.Video) MediaCard {
 	}
 	if v.CommentSearch.Word != "" {
 		extra["commentSearch"] = v.CommentSearch.Word
+	}
+	if words := relatedSearches(v); len(words) > 0 {
+		extra["relatedSearches"] = words
 	}
 	if v.Avatar != "" {
 		extra["authorAvatar"] = e.ImageURL(mode, v.Avatar)

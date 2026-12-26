@@ -151,6 +151,8 @@ final class CoreMediaRepository: AsyncMediaRepository {
         if card.source == .hongguo, !ep.isEmpty {
             return "\(card.id):\(ep)"
         }
+        // A Bilibili post's comments are filed under its own thread, not under its `dyn:` id (#1134).
+        if let thread = card.extra["commentTarget"]?.stringValue, !thread.isEmpty { return thread }
         return card.id
     }
 
@@ -1164,7 +1166,10 @@ final class CoreMediaRepository: AsyncMediaRepository {
         app.skipLiveInShortFeed = core.skipLive
         app.hiddenDouyinChannels = core.hiddenDouyinChannels
         app.douyinBlockedAuthors = core.douyinFilter.blockedAuthors
-        app.douyinAds = DouyinAdRules(skips: core.skipAds, enhanced: core.douyinFilter.skipCommerce, inPicks: core.douyinFilter.adsInPicks)
+        app.douyinAds = DouyinAdRules(
+            skips: core.skipAds, enhanced: core.douyinFilter.skipCommerce, inPicks: core.douyinFilter.adsInPicks,
+            keywords: core.douyinFilter.keywords
+        )
         app.tiktokRegion = core.tiktokRegion
         app.overseasProxyURL = core.proxyUrl
         app.tvboxUseProxy = core.tvboxUseProxy
@@ -1208,6 +1213,7 @@ final class CoreMediaRepository: AsyncMediaRepository {
         core.skipAds = app.douyinAds.skips
         core.douyinFilter.skipCommerce = app.douyinAds.enhanced
         core.douyinFilter.adsInPicks = app.douyinAds.inPicks
+        core.douyinFilter.keywords = app.douyinAds.keywords
         core.tiktokRegion = app.tiktokRegion
         core.proxyUrl = app.overseasProxyURL
         core.tvboxUseProxy = app.tvboxUseProxy
